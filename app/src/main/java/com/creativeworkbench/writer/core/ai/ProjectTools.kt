@@ -7,6 +7,7 @@ import com.creativeworkbench.writer.core.data.ForeshadowingRepository
 import com.creativeworkbench.writer.core.data.NoteEntity
 import com.creativeworkbench.writer.core.data.NoteKind
 import com.creativeworkbench.writer.core.data.NoteRepository
+import com.creativeworkbench.writer.core.data.OpenChapterResult
 import com.creativeworkbench.writer.core.data.OutlineNodeEntity
 import com.creativeworkbench.writer.core.data.OutlineRepository
 import com.creativeworkbench.writer.core.data.SaveResult
@@ -476,13 +477,28 @@ class ProjectTools(
                         "已写入《" + chapter.title + "》末尾（" + paragraphs.sumOf { it.length } + " 字）"
                     is SaveResult.Conflict ->
                         throw IllegalStateException("这一章刚被改过（正在编辑？），回到编辑器再试")
+                    SaveResult.Stale ->
+                        throw IllegalStateException("数据刚被导入或清空，这一章的内容已过期，请重新打开再试")
                     SaveResult.NotFound -> throw IllegalStateException("章节不存在")
                 }
             }
             "set_chapter_summary" -> {
                 val chapter = resolveChapter(args["chapter"].orEmpty())
                     ?: throw IllegalStateException("找不到章节")
-                chapters.updateSummary(chapter.id, args["summary"].orEmpty())
+                // 摘要也属于章节元数据：必须像正文写入一样带 revision，
+                // 否则用户在编辑器改本章时应用 AI 摘要提案会静默覆盖。
+                val opened = chapters.openChapter(chapter.id)
+                if (opened !is OpenChapterResult.Ok) {
+                    throw IllegalStateException("这一章打不开，回到编辑器再试")
+                }
+                val applied = chapters.updateSummary(
+                    chapter.id,
+                    args["summary"],
+                    opened.opened.chapter.revision
+                )
+                if (!applied) {
+                    throw IllegalStateException("这一章刚被改过（正在编辑？），回到编辑器再试")
+                }
                 "已写入《" + chapter.title + "》的摘要"
             }
             "add_foreshadowing" -> {

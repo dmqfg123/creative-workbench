@@ -30,8 +30,13 @@ class EditorPositionStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences("editor_positions", Context.MODE_PRIVATE)
 
+    /** 位置日志只在 debug 打：release 里每次滚动都会刷 logcat，还泄露章节内容线索。 */
+    private fun logPos(message: String) {
+        if (com.creativeworkbench.writer.BuildConfig.DEBUG) android.util.Log.i("WB_POS", message)
+    }
+
     fun save(chapterId: String, caret: Int, scrollRatio: Float, topChar: Int = 0) {
-        android.util.Log.i("WB_POS", "save " + chapterId.take(8) + " caret=" + caret +
+        logPos("save " + chapterId.take(8) + " caret=" + caret +
             " ratio=" + String.format(java.util.Locale.US, "%.3f", scrollRatio) + " top=" + topChar)
         prefs.edit()
             .putInt(chapterId + ":caret", caret.coerceAtLeast(0))
@@ -44,7 +49,7 @@ class EditorPositionStore(context: Context) {
     fun load(chapterId: String): EditorPosition? {
         val at = prefs.getLong(chapterId + ":at", 0L)
         if (at <= 0L) {
-            android.util.Log.i("WB_POS", "load " + chapterId.take(8) + " -> none")
+            logPos("load " + chapterId.take(8) + " -> none")
             return null
         }
         return EditorPosition(
@@ -54,8 +59,7 @@ class EditorPositionStore(context: Context) {
             topChar = prefs.getInt(chapterId + ":top", 0),
             updatedAtMs = at
         ).also {
-            android.util.Log.i(
-                "WB_POS",
+            logPos(
                 "load " + chapterId.take(8) + " -> caret=" + it.caret + " ratio=" +
                     String.format(java.util.Locale.US, "%.3f", it.scrollRatio) + " top=" + it.topChar
             )

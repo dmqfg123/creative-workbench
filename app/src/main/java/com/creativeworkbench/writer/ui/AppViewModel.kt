@@ -25,8 +25,7 @@ data class AppState(
     val currentWorkId: String? = null,
     val currentChapterId: String? = null,
     val apiConfigured: Boolean = false,
-    val lastBackupAt: Long? = null,
-    val notesEnabled: Boolean = true
+    val lastBackupAt: Long? = null
 )
 
 sealed interface AppEvent {
@@ -53,14 +52,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val settings = settingsRepository.settings
 
-    private val _appState = MutableStateFlow(AppState(notesEnabled = settings.value.notesEnabled))
+    private val _appState = MutableStateFlow(AppState())
     val appState: StateFlow<AppState> = _appState.asStateFlow()
 
     private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
     init {
-        assembleModules()
         // 冷启动先把「当前作品」补上：不然在笔记页新建的人物/设定 workId 为空，
         // 永远进不了 AI 上下文（笔记页却写着「每次 AI 调用都会带上」）。
         viewModelScope.launch {
@@ -80,27 +78,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun assembleModules() {
-        val enabled = if (settings.value.notesEnabled) setOf("notes") else emptySet()
-        container.moduleRuntime.assemble(enabled)
-        _appState.value = _appState.value.copy(notesEnabled = settings.value.notesEnabled)
-    }
-
-    fun setNotesEnabled(enabled: Boolean) {
-        com.creativeworkbench.writer.core.common.Breadcrumbs.record(
-            if (enabled) "打开设定笔记模块" else "关闭设定笔记模块"
-        )
-        settingsRepository.setNotesEnabled(enabled)
-        assembleModules()
-    }
-
     fun setTheme(mode: ThemeMode) = settingsRepository.setTheme(mode)
 
     fun setFontSize(preset: FontSizePreset) = settingsRepository.setFontSize(preset)
 
     fun setAllowCleartextHttp(enabled: Boolean) = settingsRepository.setAllowCleartextHttp(enabled)
-
-    fun setFpsOverlay(enabled: Boolean) = settingsRepository.setFpsOverlay(enabled)
 
     fun createWork(title: String) {
         viewModelScope.launch {
@@ -282,7 +264,4 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun saveChapter(chapterId: String, blocks: List<com.creativeworkbench.writer.core.data.Block>, revision: Long): SaveResult =
         chapterRepository.saveChapter(chapterId, blocks, revision, UpdateSource.UserInput)
 
-    suspend fun appendJournal(chapterId: String, blockId: String, text: String) {
-        chapterRepository.appendJournal(chapterId, blockId, text)
-    }
 }

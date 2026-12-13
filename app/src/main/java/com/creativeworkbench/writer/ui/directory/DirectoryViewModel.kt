@@ -27,6 +27,34 @@ class DirectoryViewModel(
     val chapters: StateFlow<List<ChapterEntity>> = repository.observeChapters(workId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /** 卷：目录页的一级分组（1.4.0）。 */
+    private val volumeRepository = (application as WorkbenchApp).container.volumes
+    val volumes: StateFlow<List<com.creativeworkbench.writer.core.data.VolumeEntity>> =
+        volumeRepository.observe(workId)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun addVolume(title: String) {
+        viewModelScope.launch {
+            runCatching { volumeRepository.create(workId, title) }
+                .onFailure { _messages.emit("新建卷失败：" + (it.message ?: "存储错误")) }
+        }
+    }
+
+    fun renameVolume(id: String, title: String) {
+        viewModelScope.launch { runCatching { volumeRepository.rename(id, title) } }
+    }
+
+    fun deleteVolume(id: String) {
+        viewModelScope.launch {
+            runCatching { volumeRepository.delete(id) }
+                .onSuccess { _messages.emit("已删卷，章节回到第一卷") }
+        }
+    }
+
+    fun moveChapterToVolume(chapterId: String, volumeId: String) {
+        viewModelScope.launch { runCatching { volumeRepository.moveChapter(chapterId, volumeId) } }
+    }
+
     private val _work = MutableStateFlow<WorkEntity?>(null)
     val work: StateFlow<WorkEntity?> = _work.asStateFlow()
 

@@ -14,7 +14,8 @@ class SettingInjectorTest {
         content: String,
         kind: String = NoteKind.CHARACTER,
         aliases: String = "",
-        pinned: Boolean = false
+        pinned: Boolean = false,
+        injection: String = "auto"
     ) = NoteEntity(
         id = id,
         workId = "w1",
@@ -25,6 +26,7 @@ class SettingInjectorTest {
         tags = "",
         aiReference = false,
         pinned = pinned,
+        injection = injection,
         createdAtMs = 1L,
         updatedAtMs = 1L,
         sourceNoteId = null
@@ -104,6 +106,24 @@ class SettingInjectorTest {
         assertTrue(result.kept.isEmpty())
         assertTrue(result.omitted.isEmpty())
         assertEquals(0, result.usedTokens)
+    }
+
+    @Test
+    fun alwaysNoteIsKeptEvenWhenOrderIsPreservedAndBudgetIsTiny() {
+        // 自动模式（preserveOrder）以前把「常驻」当普通条目排队，预算一满就被砍。
+        val always = note("a", "甲", "常驻设定".repeat(50), injection = "always")
+        val other = note("b", "乙", "普通设定")
+        val result = SettingInjector.inject(listOf(other, always), "无关正文", 10, preserveOrder = true)
+        assertTrue("常驻条目必须进上下文", result.kept.any { it.note.id == "a" })
+        assertTrue("预算装不下时要标记溢出", result.overflowed)
+    }
+
+    @Test
+    fun isAlwaysCoversInjectionAndLegacyPinned() {
+        assertTrue(SettingInjector.isAlways(note("a", "甲", "x", injection = "always")))
+        assertTrue(SettingInjector.isAlways(note("b", "乙", "x", pinned = true)))
+        assertTrue(!SettingInjector.isAlways(note("c", "丙", "x")))
+        assertTrue(!SettingInjector.isAlways(note("d", "丁", "x", injection = "never")))
     }
 
     @Test

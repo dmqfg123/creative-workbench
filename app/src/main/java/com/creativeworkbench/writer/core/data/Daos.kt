@@ -84,6 +84,9 @@ interface NoteDao {
     @Query("UPDATE notes SET aiReference = :value, updatedAtMs = :now WHERE id = :id")
     suspend fun setAiReference(id: String, value: Boolean, now: Long)
 
+    @Query("UPDATE notes SET injection = :value, updatedAtMs = :now WHERE id = :id")
+    suspend fun setInjection(id: String, value: String, now: Long)
+
     @Query("SELECT * FROM notes WHERE workId = :workId")
     suspend fun listByWork(workId: String): List<NoteEntity>
 
@@ -107,6 +110,51 @@ interface NoteDao {
     suspend fun delete(id: String)
 
     @Query("DELETE FROM notes")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface NoteRelationDao {
+    @Query("SELECT * FROM note_relations WHERE fromId = :noteId OR toId = :noteId ORDER BY createdAtMs ASC")
+    suspend fun forNote(noteId: String): List<NoteRelationEntity>
+
+    @Query("SELECT * FROM note_relations")
+    suspend fun all(): List<NoteRelationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(relation: NoteRelationEntity)
+
+    @Query("DELETE FROM note_relations WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("DELETE FROM note_relations WHERE fromId = :noteId OR toId = :noteId")
+    suspend fun deleteForNote(noteId: String)
+
+    @Query("DELETE FROM note_relations")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface NoteChangeDao {
+    @Query("SELECT * FROM note_changes WHERE noteId = :noteId ORDER BY createdAtMs ASC")
+    suspend fun forNote(noteId: String): List<NoteChangeEntity>
+
+    @Query("SELECT * FROM note_changes")
+    suspend fun all(): List<NoteChangeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(change: NoteChangeEntity)
+
+    @Query("DELETE FROM note_changes WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("DELETE FROM note_changes WHERE noteId = :noteId")
+    suspend fun deleteForNote(noteId: String)
+
+    @Query("DELETE FROM note_changes WHERE chapterId = :chapterId")
+    suspend fun deleteForChapter(chapterId: String)
+
+    @Query("DELETE FROM note_changes")
     suspend fun deleteAll()
 }
 
@@ -192,12 +240,27 @@ interface SettingDao {
 }
 
 @Dao
-interface ModuleDao {
-    @Query("SELECT * FROM modules")
-    suspend fun all(): List<ModuleEntity>
+interface VolumeDao {
+    @Query("SELECT * FROM volumes WHERE workId = :workId ORDER BY orderIndex ASC")
+    fun observeByWork(workId: String): Flow<List<VolumeEntity>>
+
+    @Query("SELECT * FROM volumes WHERE workId = :workId ORDER BY orderIndex ASC")
+    suspend fun listByWork(workId: String): List<VolumeEntity>
+
+    @Query("SELECT * FROM volumes WHERE id = :id")
+    suspend fun byId(id: String): VolumeEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun put(module: ModuleEntity)
+    suspend fun insert(volume: VolumeEntity)
+
+    @Query("DELETE FROM volumes WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("SELECT * FROM volumes ORDER BY workId ASC, orderIndex ASC")
+    suspend fun listAll(): List<VolumeEntity>
+
+    @Query("DELETE FROM volumes")
+    suspend fun deleteAll()
 }
 
 @Dao

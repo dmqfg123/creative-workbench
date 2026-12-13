@@ -23,7 +23,16 @@ class ForeshadowingRepository(private val db: WorkbenchDatabase) {
         db.foreshadowingDao().insert(item)
     }
 
-    suspend fun create(workId: String, title: String, detail: String, plantedChapterId: String?, dueChapterId: String?) =
+    suspend fun create(
+        workId: String,
+        title: String,
+        detail: String,
+        plantedChapterId: String?,
+        dueChapterId: String?,
+        evidenceText: String = "",
+        evidenceChapterId: String? = null,
+        evidenceRevision: Long = 0L
+    ) =
         withContext(Dispatchers.IO) {
             val item = ForeshadowingEntity(
                 id = UUID.randomUUID().toString(),
@@ -32,7 +41,10 @@ class ForeshadowingRepository(private val db: WorkbenchDatabase) {
                 detail = detail.trim(),
                 plantedChapterId = plantedChapterId,
                 dueChapterId = dueChapterId,
-                status = "planted"
+                status = "planted",
+                evidenceText = evidenceText.trim(),
+                evidenceChapterId = evidenceChapterId,
+                evidenceRevision = evidenceRevision
             )
             db.foreshadowingDao().insert(item)
             item

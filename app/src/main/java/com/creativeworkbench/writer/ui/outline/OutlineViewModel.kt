@@ -102,9 +102,31 @@ class OutlineViewModel(
 
     // ---- 伏笔账本 ----
 
-    fun addForeshadow(title: String, detail: String, plantedChapterId: String?, dueChapterId: String?) {
+    fun addForeshadow(
+        title: String,
+        detail: String,
+        plantedChapterId: String?,
+        dueChapterId: String?,
+        evidenceText: String = "",
+        evidenceChapterId: String? = null
+    ) {
         viewModelScope.launch {
-            runCatching { foreshadowingRepository.create(workId, title, detail, plantedChapterId, dueChapterId) }
+            // 证据锚：记下「引用来自哪一章、当时的 revision」，章改过就能提示复核
+            val evidenceChapter = evidenceChapterId?.let { id ->
+                state.value.chapters.firstOrNull { it.id == id }
+            }
+            runCatching {
+                foreshadowingRepository.create(
+                    workId = workId,
+                    title = title,
+                    detail = detail,
+                    plantedChapterId = plantedChapterId,
+                    dueChapterId = dueChapterId,
+                    evidenceText = evidenceText,
+                    evidenceChapterId = evidenceChapter?.id,
+                    evidenceRevision = evidenceChapter?.revision ?: 0L
+                )
+            }
         }
     }
 

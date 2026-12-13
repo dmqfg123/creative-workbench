@@ -39,17 +39,39 @@ object MentionIndex {
      */
     fun countIn(note: NoteEntity, text: String): Int {
         if (text.isBlank()) return 0
+        // 排除词：先把这些词在正文里替换成等长空格，再按正常规则数。
+        // 不能从名字里删——同名就永远匹配不到了；替换成等长空白则不影响偏移与其它词。
+        val scanText = maskExclusions(note.exclusionWords, text)
         // 长名先匹配并占位，短名/别名不许落在已被占用的字符上：
         // 「林小满」命中后，别名「小满」不该在同一个位置再算一次。
         // 不这么做的话，名字越长、别名越多，命中次数就越虚高，排序和界面数字都会失真。
         val all = names(note).mapIndexed { index, name -> name to (index == 0) }
             .sortedByDescending { it.first.length }
-        val consumed = BooleanArray(text.length)
+        val consumed = BooleanArray(scanText.length)
         var total = 0
         all.forEach { (name, allowSingle) ->
-            total += claimSpans(name, text, allowSingle, consumed)
+            total += claimSpans(name, scanText, allowSingle, consumed)
         }
         return total
+    }
+
+    /** 排除词分隔符与别名一致；替换成等长空格，保持字符偏移不变。 */
+    private fun maskExclusions(raw: String, text: String): String {
+        if (raw.isBlank()) return text
+        val words = raw.split(aliasSeparators).map { it.trim() }.filter { it.isNotEmpty() }
+        if (words.isEmpty()) return text
+        val chars = text.toCharArray()
+        var changed = false
+        words.forEach { word ->
+            var index = text.indexOf(word)
+            while (index >= 0) {
+                val end = (index + word.length).coerceAtMost(chars.size)
+                for (i in index until end) chars[i] = ' '
+                changed = true
+                index = text.indexOf(word, index + word.length.coerceAtLeast(1))
+            }
+        }
+        return if (changed) String(chars) else text
     }
 
     /** 找出 name 在 text 的位置，跳过与已占用字符重叠的那些，返回新计入的次数。 */

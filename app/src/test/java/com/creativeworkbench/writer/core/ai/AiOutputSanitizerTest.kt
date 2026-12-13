@@ -42,6 +42,19 @@ class AiOutputSanitizerTest {
     }
 
     @Test
+    fun stripsXmlWrapperAndOrphanClosingTag() {
+        // 4.1-flash 实测：整段裹 <final>，或者只在末尾丢一个 </final>
+        assertEquals("他推开门。", AiOutputSanitizer.clean("<final>他推开门。</final>"))
+        assertEquals("他推开门。", AiOutputSanitizer.clean("他推开门。</final>"))
+        assertEquals("他推开门。", AiOutputSanitizer.clean("他推开门。\n</output>\n"))
+    }
+
+    @Test
+    fun keepsComparisonSymbolsInBody() {
+        assertEquals("他说 3<5，雨还没停。", AiOutputSanitizer.clean("他说 3<5，雨还没停。"))
+    }
+
+    @Test
     fun collapsesBlankLines() {
         assertEquals("一\n\n二", AiOutputSanitizer.clean("一\n\n\n\n二"))
     }

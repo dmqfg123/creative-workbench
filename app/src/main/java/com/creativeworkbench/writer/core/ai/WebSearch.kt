@@ -48,20 +48,25 @@ class WebSearchClient {
         query: String,
         provider: SearchProvider,
         apiKey: String,
-        customUrl: String
+        customUrl: String,
+        allowCleartext: Boolean = false
     ): WebSearchOutcome = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext WebSearchOutcome.Error("检索词为空")
         // 共享连接池（search 是带 30s 读超时的克隆），不再每次检索都新建 client
         val client = HttpClientProvider.search
-        val request = runCatching { buildRequest(provider, query, apiKey, customUrl) }
+        val request = runCatching { buildRequest(provider, query, apiKey, customUrl, allowCleartext) }
             .getOrElse { error -> return@withContext WebSearchOutcome.Error(error.message ?: "请求构造失败") }
             ?: return@withContext WebSearchOutcome.Error("这个搜索服务需要先填 API Key（更多 → AI 助手 → 联网搜索）")
         runCatching {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
+                    val detail = runCatching {
+                        JSONObject(body).optString("message").takeIf { it.isNotBlank() }
+                    }.getOrNull()?.take(160)?.replace("\n", " ")
+                        ?: "（服务端未给出具体原因）"
                     return@withContext WebSearchOutcome.Error(
-                        "搜索失败（" + response.code + "）：" + body.take(160).replace("\n", " ")
+                        "搜索失败（" + response.code + "）：" + detail
                     )
                 }
                 val hits = parse(provider, body)
@@ -80,7 +85,8 @@ class WebSearchClient {
         provider: SearchProvider,
         query: String,
         apiKey: String,
-        customUrl: String
+        customUrl: String,
+        allowCleartext: Boolean
     ): Request? {
         val json = "application/json".toMediaType()
         fun post(url: String, body: JSONObject, headerName: String? = null): Request {
@@ -129,6 +135,12 @@ class WebSearchClient {
             SearchProvider.CUSTOM -> {
                 val url = customUrl.trim()
                 if (url.isEmpty()) return null
+                // 和 AiClient 的 endpointFor 同一条规则：默认只允许 https，
+                // 否则用户填 http 地址时 Authorization: Bearer <key> 会明文过网。
+                val scheme = runCatching { java.net.URI(url).scheme?.lowercase() }.getOrNull()
+                if (scheme != "https" && !(scheme == "http" && allowCleartext)) {
+                    error("自定义检索地址只允许 https；要用 http 请在 AI 助手里打开「允许明文 HTTP」")
+                }
                 val builder = Request.Builder()
                     .url(url)
                     .post(

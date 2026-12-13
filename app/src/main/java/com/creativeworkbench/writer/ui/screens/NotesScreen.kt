@@ -131,7 +131,8 @@ fun NotesScreen(
     }
 
     val activeWork = works.firstOrNull { it.id == workFilter } ?: works.firstOrNull { it.id == currentWorkId }
-    val filtered = notes
+    val filtered = remember(notes, workFilter, kindFilter, tagFilter, query) {
+        notes
         .filter { note ->
             (workFilter == null || note.workId == null || note.workId == workFilter)
         }
@@ -154,6 +155,7 @@ fun NotesScreen(
                 note.content.contains(needle, ignoreCase = true) ||
                 note.tags.contains(needle, ignoreCase = true)
         }
+    }
 
     val filteredIds = filtered.map { it.id }
     val allSelected = filteredIds.isNotEmpty() && filteredIds.all { it in selected }

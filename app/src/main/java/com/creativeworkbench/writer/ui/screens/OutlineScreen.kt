@@ -40,6 +40,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -332,8 +333,8 @@ fun OutlineScreen(
         ForeshadowSheet(
             items = state.foreshadowing,
             chapters = state.chapters,
-            onCreate = { title, detail, planted, due ->
-                viewModel.addForeshadow(title, detail, planted, due)
+            onCreate = { title, detail, planted, due, evidence, evidenceChapterId ->
+                viewModel.addForeshadow(title, detail, planted, due, evidence, evidenceChapterId)
             },
             onMarkPaid = { item, chapterId -> viewModel.markForeshadowPaid(item, chapterId) },
             onDelete = { id ->
@@ -448,7 +449,7 @@ private fun TemplateSheet(
 private fun ForeshadowSheet(
     items: List<ForeshadowingEntity>,
     chapters: List<com.creativeworkbench.writer.core.data.ChapterEntity>,
-    onCreate: (title: String, detail: String, plantedChapterId: String?, dueChapterId: String?) -> Unit,
+    onCreate: (title: String, detail: String, plantedChapterId: String?, dueChapterId: String?, evidenceText: String, evidenceChapterId: String?) -> Unit,
     onMarkPaid: (ForeshadowingEntity, String?) -> Unit,
     onDelete: (String) -> Unit,
     onDismiss: () -> Unit
@@ -521,6 +522,33 @@ private fun ForeshadowSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        // 证据锚：原文引用 + 取引用时的章节版本；章改过就提示复核（1.2）
+                        if (com.creativeworkbench.writer.core.data.ForeshadowingEvidence.hasEvidence(item.evidenceText)) {
+                            val evidenceIndex = chapters.indexOfFirst { it.id == item.evidenceChapterId }
+                            val evidenceRevisionNow = chapters.getOrNull(evidenceIndex)?.revision
+                            val evidenceStale = com.creativeworkbench.writer.core.data.ForeshadowingEvidence
+                                .isStale(item.evidenceText, item.evidenceRevision, evidenceRevisionNow)
+                            Text(
+                                "证据：" + item.evidenceText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            // 「没选来源章」和「来源章被删」要分开说：前者是用户没选，后者是数据没了
+                            val sourceLabel = when {
+                                item.evidenceChapterId == null -> "未记录来源章"
+                                evidenceIndex >= 0 -> "第 " + (evidenceIndex + 1) + " 章"
+                                else -> "来源章已删除"
+                            }
+                            Text(
+                                sourceLabel + (if (item.evidenceRevision > 0) " · r" + item.evidenceRevision else "") +
+                                    if (evidenceStale) "（该章已改到 r" + (evidenceRevisionNow ?: 0) + "，建议复核）" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (evidenceStale) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (item.status != "paid") {
                                 TextButton(onClick = { onMarkPaid(item, null) }) { Text("标记已回收") }
@@ -546,8 +574,8 @@ private fun ForeshadowSheet(
         ForeshadowDialog(
             chapters = chapters,
             onDismiss = { adding = false },
-            onSave = { title, detail, planted, due ->
-                onCreate(title, detail, planted, due)
+            onSave = { title, detail, planted, due, evidence ->
+                onCreate(title, detail, planted, due, evidence, planted)
                 adding = false
             }
         )
@@ -558,12 +586,13 @@ private fun ForeshadowSheet(
 private fun ForeshadowDialog(
     chapters: List<com.creativeworkbench.writer.core.data.ChapterEntity>,
     onDismiss: () -> Unit,
-    onSave: (title: String, detail: String, plantedChapterId: String?, dueChapterId: String?) -> Unit
+    onSave: (title: String, detail: String, plantedChapterId: String?, dueChapterId: String?, evidenceText: String) -> Unit
 ) {
     var title by remember { mutableStateOf("") }
     var detail by remember { mutableStateOf("") }
     var planted by remember { mutableStateOf<String?>(null) }
     var due by remember { mutableStateOf<String?>(null) }
+    var evidence by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("新埋伏笔") },
@@ -582,6 +611,13 @@ private fun ForeshadowDialog(
                     onValueChange = { detail = it },
                     label = { Text("细节（谁看到的、什么东西）") },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 140.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = evidence,
+                    onValueChange = { evidence = it },
+                    label = { Text("证据：从埋设章里抄一句原文（可选）") },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp, max = 120.dp)
                 )
                 Spacer(Modifier.height(8.dp))
                 Text("埋在哪章", style = MaterialTheme.typography.labelSmall)
@@ -614,7 +650,7 @@ private fun ForeshadowDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(title, detail, planted, due) }) { Text("保存") }
+            TextButton(onClick = { onSave(title, detail, planted, due, evidence) }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         shape = MaterialTheme.shapes.large
@@ -632,7 +668,7 @@ private fun OutlineEditorDialog(
     var title by remember { mutableStateOf(node?.title.orEmpty()) }
     var content by remember { mutableStateOf(node?.content.orEmpty()) }
     var chapterId by remember { mutableStateOf(node?.chapterId ?: defaultChapterId) }
-    var targetWords by remember { mutableStateOf(node?.targetWords ?: 0) }
+    var targetWords by remember { mutableIntStateOf(node?.targetWords ?: 0) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (node == null) "新建大纲节点" else "编辑大纲节点") },

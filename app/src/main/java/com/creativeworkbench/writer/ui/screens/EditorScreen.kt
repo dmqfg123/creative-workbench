@@ -79,6 +79,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,7 +102,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.background
@@ -135,6 +135,8 @@ import com.creativeworkbench.writer.core.data.NoteEntity
 import com.creativeworkbench.writer.core.data.NoteKind
 import com.creativeworkbench.writer.core.settings.FontSizePreset
 import com.creativeworkbench.writer.core.ai.AiActions
+import com.creativeworkbench.writer.core.ai.AiIssue
+import com.creativeworkbench.writer.core.ai.IssueStatus
 import com.creativeworkbench.writer.core.ai.SelectionInfo
 import com.creativeworkbench.writer.core.ai.WriteTarget
 import com.creativeworkbench.writer.ui.ai.AiPanel
@@ -148,6 +150,8 @@ import com.creativeworkbench.writer.ui.design.PillButton
 import com.creativeworkbench.writer.ui.design.Tag
 import com.creativeworkbench.writer.ui.editor.BodyEditor
 import com.creativeworkbench.writer.ui.editor.BodyEditorController
+import com.creativeworkbench.writer.ui.editor.SnippetBar
+import com.creativeworkbench.writer.ui.editor.SnippetStore
 import com.creativeworkbench.writer.ui.editor.EditorViewModel
 import com.creativeworkbench.writer.ui.editor.EditorViewModelFactory
 import com.creativeworkbench.writer.ui.editor.MergedBlock
@@ -164,7 +168,6 @@ fun EditorScreen(
     workId: String,
     chapterId: String,
     notes: List<NoteEntity>,
-    notesEnabled: Boolean,
     onBack: () -> Unit,
     onSwitchChapter: (String) -> Unit,
     onOpenDirectory: () -> Unit,
@@ -198,6 +201,24 @@ fun EditorScreen(
     var aiOpen by remember { mutableStateOf(false) }
     var pendingSelection by remember { mutableStateOf<SelectionInfo?>(null) }
     val composedAtMs = remember { android.os.SystemClock.elapsedRealtime() }
+    // 1.4.0 手感项（都存在 settings.aiPrefs 里，不新增表）
+    val immersive = app.container.settings.aiPref("immersive", "true").toBoolean()
+    val typewriter = app.container.settings.aiPref("typewriter", "false").toBoolean()
+    val previewMode = app.container.settings.aiPref("preview_mode", "false").toBoolean()
+    var editing by remember { mutableStateOf(!previewMode) }
+    var typing by remember { mutableStateOf(false) }
+    val imeVisible = androidx.compose.foundation.layout.WindowInsets.ime
+        .getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+    val hideHeader = immersive && typing && imeVisible && !aiOpen
+    LaunchedEffect(state.blocks) {
+        typing = true
+        kotlinx.coroutines.delay(3000)
+        typing = false
+    }
+    // 快捷输入栏：词条存 prefs JSON，最多 30 条
+    var snippets by remember {
+        mutableStateOf(SnippetStore.parse(app.container.settings.aiPref("snippets", "[]")))
+    }
     // 单一编辑面的控制器：外部改文本/定位光标/滚动都由它做，绝不 setText
     val bodyController = remember { BodyEditorController() }
     val density = LocalDensity.current
@@ -210,9 +231,10 @@ fun EditorScreen(
     var chapterSheetOpen by remember { mutableStateOf(false) }
     var historyOpen by remember { mutableStateOf(false) }
     var checkSheetOpen by remember { mutableStateOf(false) }
-    // AI 检查结果落到编辑器状态：关掉面板、跳去改字之后回来还在，不用重跑（重跑要花钱）
-    LaunchedEffect(aiState.issues, aiState.action?.id) {
-        if (aiState.action?.id == AiActions.CHECK && aiState.issues.isNotEmpty()) {
+    // AI 检查结果落到编辑器状态并按章落盘：关面板、换章、杀进程回来都还在（重跑要花钱）。
+    // 解析成功就收（包括「0 条」——那也是一次结论），解析失败则不动旧结果，由面板提示重跑。
+    LaunchedEffect(aiState.checkParsed, aiState.issues) {
+        if (aiState.action?.id == AiActions.CHECK && aiState.checkParsed == true) {
             viewModel.setCheckIssues(aiState.issues)
         }
     }
@@ -236,7 +258,7 @@ fun EditorScreen(
     }
 
     LaunchedEffect(state.loading) {
-        if (!state.loading) {
+        if (!state.loading && com.creativeworkbench.writer.BuildConfig.DEBUG) {
             android.util.Log.i(
                 "WB_PERF",
                 "content_ms=" + (android.os.SystemClock.elapsedRealtime() - composedAtMs)
@@ -292,11 +314,13 @@ fun EditorScreen(
         }
         if (!bodyController.isAttached) return@LaunchedEffect
         // setCaret 只放光标不滚动；滚动交给 restoreScroll 按比例做
-        android.util.Log.i(
-            "WB_POS",
-            "restore-chapter " + chapterId.take(8) + " caret=" + position.caret +
-                " ratio=" + String.format(java.util.Locale.US, "%.3f", position.scrollRatio)
-        )
+        if (com.creativeworkbench.writer.BuildConfig.DEBUG) {
+            android.util.Log.i(
+                "WB_POS",
+                "restore-chapter " + chapterId.take(8) + " caret=" + position.caret +
+                    " ratio=" + String.format(java.util.Locale.US, "%.3f", position.scrollRatio)
+            )
+        }
         if (position.caret > 0) bodyController.setCaret(position.caret)
         delay(60)
         // 主锚点：字符偏移（换字号/换屏宽也落在同一句）；没有偏移才退回比例/光标
@@ -316,8 +340,11 @@ fun EditorScreen(
     // 单一编辑面下这是 EditText 自己的 requestRectangleOnScreen，不再靠 LazyColumn 算偏移，
     // 所以「长段落里的光标」也能保证可见（旧的分块设计这里必然失败）。
     val imePx = WindowInsets.ime.getBottom(density)
-    LaunchedEffect(imePx, state.activeBlockId) {
-        if (imePx <= 0) return@LaunchedEffect
+    // 只认「键盘弹出/收起」这个布尔态：imePx 在动画期间每帧都变，
+    // 直接当 key 会让这段每帧重启、反复排 3 次定位（违反「一次性定位」红线）。
+    val imeVisibleForCaret = imePx > 0
+    LaunchedEffect(imeVisibleForCaret, state.activeBlockId) {
+        if (!imeVisibleForCaret) return@LaunchedEffect
         listOf(120L, 360L, 700L).forEach { wait ->
             delay(wait)
             bodyController.scrollCaretIntoView()
@@ -368,13 +395,6 @@ fun EditorScreen(
     val activeBlockText = state.blocks.firstOrNull { it.id == state.activeBlockId }?.text
 
     Box(Modifier.fillMaxSize()) {
-    if (settings.fpsOverlay) {
-        FpsOverlay(
-            Modifier
-                .align(Alignment.TopStart)
-                .padding(start = 12.dp, top = 6.dp)
-        )
-    }
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 10.dp),
@@ -440,15 +460,13 @@ fun EditorScreen(
                     modifier = Modifier.size(22.dp)
                 )
             }
-            if (notesEnabled) {
-                IconButton(onClick = { notesOpen = true }, modifier = Modifier.size(44.dp)) {
-                    Icon(
-                        painterResource(R.drawable.ic_notes),
-                        contentDescription = "笔记抽屉",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
+            IconButton(onClick = { notesOpen = true }, modifier = Modifier.size(44.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_notes),
+                    contentDescription = "笔记抽屉",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(22.dp)
+                )
             }
         }
 
@@ -471,6 +489,7 @@ fun EditorScreen(
 
         Column(Modifier.fillMaxSize().imePadding()) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp)) {
+                if (!hideHeader) {
                 EditorHeader(
                     chapterTitle = state.chapterTitle,
                     wordCount = state.wordCount,
@@ -496,32 +515,71 @@ fun EditorScreen(
                     onRetrySave = { viewModel.retrySave() },
                     onExportBackup = { backupExport.launch("雨刮模拟器-紧急备份.json.gz") }
                 )
+                }
                 // 正文：一整章一个 EditText（见 BodyEditor 的注释：为什么不能一段一个）
-                BodyEditor(
-                    controller = bodyController,
-                    text = viewModel.bodyText(),
-                    textSizeSp = bodySize,
-                    lineHeightSp = lineHeight,
-                    onTextChange = { viewModel.onBodyEdited(it) },
-                    onSelectionChange = { viewModel.onCaretMoved(it) },
-                    onAiRewriteSelection = { start, end, selected ->
-                        val info = viewModel.selectionInfo(start, end)
-                        if (info != null) {
-                            pendingSelection = info
-                            keyboard?.hide()
-                            aiOpen = true
-                            aiViewModel.prepare(AiActions.REWRITE, state.blocks, info.blockId, info)
-                        } else {
-                            // 跨段选中、或选区在点菜单前被输入法改短了：给个明确提示，别静默无反应
-                            android.widget.Toast.makeText(
-                                context,
-                                "改写只支持单段选中：请只选一段文字（跨段请分段改）",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
+                Box(Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = 4.dp)) {
+                    BodyEditor(
+                        controller = bodyController,
+                        text = viewModel.bodyText(),
+                        textSizeSp = bodySize,
+                        lineHeightSp = lineHeight,
+                        onTextChange = { viewModel.onBodyEdited(it) },
+                        onSelectionChange = { viewModel.onCaretMoved(it) },
+                        onAiRewriteSelection = { start, end, selected ->
+                            val info = viewModel.selectionInfo(start, end)
+                            if (info != null) {
+                                pendingSelection = info
+                                keyboard?.hide()
+                                aiOpen = true
+                                aiViewModel.prepare(AiActions.REWRITE, state.blocks, info.blockId, info)
+                            } else {
+                                // 跨段选中、或选区在点菜单前被输入法改短了：给个明确提示，别静默无反应
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "改写只支持单段选中：请只选一段文字（跨段请分段改）",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        typewriter = typewriter,
+                        aiRanges = viewModel.aiRanges(),
+                        onSelectionRange = { s, e -> viewModel.onSelectionChanged(s, e) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // 预览模式：整块盖一层"点一下开始编辑"，不碰 EditText 本身
+                    if (previewMode && !editing) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .clickable { editing = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "预览模式 · 点一下开始编辑",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                    },
-                    modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = 12.dp)
-                )
+                    }
+                }
+                if (imeVisible) {
+                    SnippetBar(
+                        items = snippets,
+                        onInsert = { bodyController.insertAtCaret(it) },
+                        onAdd = { text ->
+                            if (snippets.size >= 30) {
+                                android.widget.Toast.makeText(context, "最多 30 条，请先删一条", android.widget.Toast.LENGTH_SHORT).show()
+                            } else {
+                                snippets = snippets + text
+                                app.container.settings.rememberAiPref("snippets", SnippetStore.encode(snippets))
+                            }
+                        },
+                        onRemove = { text ->
+                            snippets = snippets - text
+                            app.container.settings.rememberAiPref("snippets", SnippetStore.encode(snippets))
+                        }
+                    )
+                }
             }
 
             AnimatedVisibility(
@@ -541,16 +599,39 @@ fun EditorScreen(
                     // 用户不知道「上移/删除」作用在哪一段，只能靠猜。
                     val activeIndex = state.caretBlockIndex
                     if (state.blocks.isNotEmpty()) {
-                        Text(
-                            "第 " + (activeIndex + 1).coerceAtMost(state.blocks.size) + " / " +
-                                state.blocks.size + " 段 · " + state.caretBlockChars + " 字",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(start = 18.dp, top = 2.dp, bottom = 2.dp)
-                        )
+                        ) {
+                            Text(
+                                buildString {
+                                    append("第 ")
+                                    append((activeIndex + 1).coerceAtMost(state.blocks.size))
+                                    append(" / ")
+                                    append(state.blocks.size)
+                                    append(" 段 · ")
+                                    append(state.caretBlockChars)
+                                    append(" 字")
+                                    if (state.selectionChars > 0) {
+                                        append(" · 已选 ")
+                                        append(state.selectionChars)
+                                        append(" 字")
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { viewModel.applyTypeset() },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)
+                            ) {
+                                Text("排版", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     }
                     // 删除段落的撤销条：内联在工具条上方，不弹窗、不盖字、不被键盘挡。
                     androidx.compose.animation.AnimatedVisibility(visible = undoBarVisible) {
@@ -563,11 +644,16 @@ fun EditorScreen(
                             onDismiss = { undoBarVisible = false }
                         )
                     }
-                    androidx.compose.animation.AnimatedVisibility(visible = state.checkIssues.isNotEmpty()) {
+                    androidx.compose.animation.AnimatedVisibility(visible = state.checkReportAtMs > 0L) {
+                        val pending = state.checkIssues.count { it.status == IssueStatus.Open }
                         CheckResultsBar(
-                            count = state.checkIssues.size,
-                            onClick = { checkSheetOpen = true },
-                            onClear = { viewModel.clearCheckIssues() }
+                            text = when {
+                                state.checkIssues.isEmpty() -> "检查过 · 没发现问题"
+                                pending == 0 -> "检查 · 全部处理完（" + state.checkIssues.size + " 条）"
+                                else -> "检查 · 待处理 " + pending + " 条"
+                            },
+                            highlight = pending > 0,
+                            onClick = { checkSheetOpen = true }
                         )
                     }
                     EditorToolbar(
@@ -604,15 +690,19 @@ fun EditorScreen(
     // 0.12 还有「右上角三点」「侧滑侧栏」两条路，三条路互相打架、
     // 右侧滑入又和系统返回手势抢边缘手势，全部砍掉，只留底部弹层。
     if (chapterSheetOpen) {
+        // 提及扫描是 O(全章 × 笔记数)：面板每次重组（切 Tab、键盘 insets）都重跑会卡
+        val mentioned = remember(chapterSheetOpen, notes, state.blocks) {
+            com.creativeworkbench.writer.core.data.MentionIndex.scan(
+                notes.filter { it.workId == null || it.workId == workId },
+                com.creativeworkbench.writer.core.data.MentionIndex.textOf(state.blocks)
+            )
+        }
         ChapterSheet(
             workTitle = state.workTitle,
             chapters = state.chapters,
             currentChapterId = chapterId,
             nextChapter = viewModel.nextChapter(),
-            mentioned = com.creativeworkbench.writer.core.data.MentionIndex.scan(
-                notes.filter { it.workId == null || it.workId == workId },
-                com.creativeworkbench.writer.core.data.MentionIndex.textOf(state.blocks)
-            ),
+            mentioned = mentioned,
             onOpenNote = { noteId -> onOpenNote(noteId) },
             onPick = { target ->
                 chapterSheetOpen = false
@@ -683,25 +773,46 @@ fun EditorScreen(
     }
 
     if (checkSheetOpen) {
+        // 段号只在「打开列表」时算一次：定位要走全文匹配，别让它跟着每次重组重算
+        val issueBlockNumbers = remember(state.checkIssues, state.blocks) {
+            state.checkIssues.associate { it.key to viewModel.issueBlockNumber(it) }
+        }
         CheckSheet(
             issues = state.checkIssues,
-            onJump = { issue ->
-                val range = viewModel.issueRange(issue)
-                if (range == null) {
-                    // 模型有时会引用正文里并不存在的片段：别静默无反应，直说
+            blockNumberOf = { issue -> issueBlockNumbers[issue.key] ?: 0 },
+            onLocate = { issue ->
+                val hit = viewModel.locateIssue(issue)
+                checkSheetOpen = false
+                if (hit != null && hit.end > hit.start) {
+                    bodyController.flashRange(hit.start, hit.end)
+                } else {
+                    // 模型偶尔引用正文里并不存在的片段：别静默无反应，落到那一段并直说
+                    viewModel.jumpToBlock(issue.blockId)
                     android.widget.Toast.makeText(
                         context,
-                        "这段原文不在正文里了（可能已被改过），可以重新检查一次",
+                        "这句原文对不上（可能已被改过），已跳到那一段",
                         android.widget.Toast.LENGTH_SHORT
                     ).show()
-                } else {
-                    bodyController.selectRange(range.first, range.second)
-                    checkSheetOpen = false
                 }
             },
             onApply = { issue ->
-                viewModel.applyIssueSuggestion(issue)
-                if (state.checkIssues.size <= 1) checkSheetOpen = false
+                val ok = viewModel.applyIssueSuggestion(issue)
+                android.widget.Toast.makeText(
+                    context,
+                    if (ok) "已替换，可撤销" else "这条建议和正文对不上，请手动改",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            },
+            onIgnore = { issue -> viewModel.ignoreIssue(issue) },
+            onReopen = { issue -> viewModel.reopenIssue(issue) },
+            onClear = {
+                viewModel.clearCheckIssues()
+                checkSheetOpen = false
+            },
+            onRecheck = {
+                checkSheetOpen = false
+                aiOpen = true
+                aiViewModel.prepare(AiActions.CHECK, state.blocks, state.activeBlockId, null)
             },
             onDismiss = { checkSheetOpen = false }
         )
@@ -721,8 +832,10 @@ fun EditorScreen(
     if (aiOpen) {
         // 只看内容哈希：revision 是「写过几次」的计数器，每次自动保存都会 +1，
         // 拿它判「正文改过没有」会把一个字没动的情况也判成过期，写入按钮白白变灰。
+        // 组合期不要每帧算 SHA-256：按 blocks 记忆，流式生成时 aiState 每秒变十几次也不重算
+        val currentHash = remember(state.blocks) { viewModel.contentHash() }
         val aiStale = aiState.resultText.isNotBlank() &&
-            aiState.contentHash != viewModel.contentHash()
+            aiState.contentHash != currentHash
         AiPanel(
             state = aiState,
             stale = aiStale,
@@ -815,17 +928,30 @@ fun EditorScreen(
                     if (result == SnackbarResult.ActionPerformed) viewModel.undo()
                 }
             },
-            onJumpToBlock = { blockId ->
-                // 面板里的问题点一下：优先选中它的「原文片段」，落到字上才能直接改
+            onLocateIssue = { issue ->
+                // 面板里的问题点一下：关面板 → 高亮那句原文（不是段首）；对不上就落到那一段并直说
                 aiOpen = false
-                val issue = aiState.issues.firstOrNull { it.blockId == blockId }
-                val range = issue?.let { viewModel.issueRange(it) }
-                if (range != null) {
-                    bodyController.selectRange(range.first, range.second)
+                aiViewModel.reset()
+                val hit = viewModel.locateIssue(issue)
+                if (hit != null && hit.end > hit.start) {
+                    bodyController.flashRange(hit.start, hit.end)
                 } else {
-                    viewModel.jumpToBlock(blockId)
+                    viewModel.jumpToBlock(issue.blockId)
+                    android.widget.Toast.makeText(
+                        context,
+                        "这句原文对不上（可能已被改过），已跳到那一段",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
                 }
             },
+            onOpenCheckList = {
+                aiOpen = false
+                aiViewModel.reset()
+                checkSheetOpen = true
+            },
+            lastCheckTotal = state.checkIssues.size,
+            lastCheckPending = state.checkIssues.count { it.status == IssueStatus.Open },
+            hasLastCheck = state.checkReportAtMs > 0L,
             // 改字数/范围/来源/勾选笔记后立刻按新配置重新装配上下文（预览马上跟着变）
             onLength = { len ->
                 aiViewModel.setLength(len)
@@ -860,6 +986,10 @@ fun EditorScreen(
             },
             onToggleFollowOutline = { on ->
                 aiViewModel.setFollowOutline(on)
+                reprepareAi()
+            },
+            onToggleStyle = { on ->
+                aiViewModel.setStyleReference(on)
                 reprepareAi()
             },
             onToggleAllNotes = { includeAll ->
@@ -897,40 +1027,6 @@ fun EditorScreen(
                 aiViewModel.reset()
                 scope.launch { snackbar.showSnackbar("已写入本章摘要") }
             }
-        )
-    }
-}
-
-
-/** 调试用帧率显示：每 500ms 统计一次实际渲染帧数，默认关。 */
-@Composable
-private fun FpsOverlay(modifier: Modifier = Modifier) {
-    var fps by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        var frames = 0
-        var last = withFrameNanos { it }
-        while (true) {
-            withFrameNanos { now ->
-                frames++
-                val elapsed = now - last
-                if (elapsed >= 500_000_000L) {
-                    fps = (frames * 1_000_000_000L / elapsed).toInt()
-                    frames = 0
-                    last = now
-                }
-            }
-        }
-    }
-    Surface(
-        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.75f),
-        shape = RoundedCornerShape(6.dp),
-        modifier = modifier
-    ) {
-        Text(
-            fps.toString() + " fps",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.inverseOnSurface,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
 }
@@ -1373,76 +1469,225 @@ private fun HistorySheet(
     }
 }
 
-/** 检查结果条：只有「N 条」和一个关闭，不加任何说明文字。 */
+/**
+ * 检查结果常驻条：只显示「待处理 N 条」，点开就是完整列表。
+ * 这里**故意没有清除按钮**——上次就是手滑一点，整份检查结果没了（再查一次要花钱）。
+ * 清除放在列表里，并且要再确认一次。
+ */
 @Composable
-private fun CheckResultsBar(count: Int, onClick: () -> Unit, onClear: () -> Unit) {
+private fun CheckResultsBar(text: String, highlight: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 20.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            "检查 " + count + " 条",
+            text,
             style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary
+            color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.weight(1f))
-        IconButton(onClick = onClear, modifier = Modifier.size(36.dp)) {
-            Icon(Icons.Default.Close, contentDescription = "清除检查结果", modifier = Modifier.size(18.dp))
-        }
+        Text(
+            "查看",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
     }
 }
 
-/** 检查结果列表：一行一条，点一下选中该条原文；有建议的可以一键替换。 */
+/**
+ * 检查结果列表（抄 Grammarly / 火龙果 / LanguageTool 的那一套）：
+ * 分类问题清单 → 点一条跳到那句原文（高亮，不是段首）→ 就地给建议、接受/忽略 → 清单跟着改动收敛。
+ * 已处理/已忽略的条目不删除：用户回头能知道自己改了什么、忽略过什么。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CheckSheet(
-    issues: List<com.creativeworkbench.writer.core.ai.AiIssue>,
-    onJump: (com.creativeworkbench.writer.core.ai.AiIssue) -> Unit,
-    onApply: (com.creativeworkbench.writer.core.ai.AiIssue) -> Unit,
+    issues: List<AiIssue>,
+    blockNumberOf: (AiIssue) -> Int,
+    onLocate: (AiIssue) -> Unit,
+    onApply: (AiIssue) -> Unit,
+    onIgnore: (AiIssue) -> Unit,
+    onReopen: (AiIssue) -> Unit,
+    onClear: () -> Unit,
+    onRecheck: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showDone by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    val pending = remember(issues) { issues.filter { it.status == IssueStatus.Open } }
+    val done = remember(issues) { issues.filter { it.status != IssueStatus.Open } }
+    val shown = if (showDone) done else pending
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 16.dp)) {
-            Text("检查结果", style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(6.dp))
-            androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 460.dp)) {
-                items(issues, key = { it.blockId + it.excerpt }) { issue ->
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { onJump(issue) }
-                            .padding(vertical = 10.dp)
-                    ) {
-                        Text(issue.excerpt, style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("检查结果", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = onRecheck) { Text("重新检查") }
+                TextButton(onClick = { confirmClear = true }) { Text("清除") }
+            }
+            Text(
+                "待处理 " + pending.size + " 条" + (if (done.isNotEmpty()) " · 已处理 " + done.size + " 条" else ""),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Tag(
+                    text = "待处理 " + pending.size,
+                    active = !showDone,
+                    onClick = { showDone = false }
+                )
+                Tag(
+                    text = "已处理 " + done.size,
+                    active = showDone,
+                    onClick = { showDone = true }
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 470.dp)) {
+                if (shown.isEmpty()) {
+                    item {
                         Text(
-                            issue.message,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            if (showDone) "还没有处理过的条目" else if (issues.isEmpty()) "这次检查没有发现问题" else "都处理完了",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 24.dp)
                         )
-                        if (issue.suggestion.isNotBlank()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    issue.suggestion,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = { onApply(issue) }) { Text("替换") }
-                            }
-                        }
                     }
-                    androidx.compose.material3.HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
                 }
+                items(shown, key = { it.key }) { issue ->
+                    CheckIssueRow(
+                        issue = issue,
+                        blockNumber = blockNumberOf(issue),
+                        onLocate = { onLocate(issue) },
+                        onApply = { onApply(issue) },
+                        onIgnore = { onIgnore(issue) },
+                        onReopen = { onReopen(issue) }
+                    )
+                    androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        }
+    }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("清除这次检查结果？") },
+            text = { Text("清除后要重新跑一次 AI 检查（会再花一次 token）。正文不受影响。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    onClear()
+                }) { Text("清除") }
+            },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
+            shape = MaterialTheme.shapes.large
+        )
+    }
+}
+
+/** 一条检查问题：严重度 + 类型 + 段号 + 说明 + 原文 + 建议（可直接替换）。 */
+@Composable
+private fun CheckIssueRow(
+    issue: AiIssue,
+    blockNumber: Int,
+    onLocate: () -> Unit,
+    onApply: () -> Unit,
+    onIgnore: () -> Unit,
+    onReopen: () -> Unit
+) {
+    val handled = issue.status != IssueStatus.Open
+    val severityColor = when (issue.severityRank) {
+        2 -> MaterialTheme.colorScheme.error
+        1 -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                issue.severityLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = severityColor
+            )
+            if (issue.category.isNotBlank()) {
+                Text(
+                    " · " + issue.category,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                (if (blockNumber > 0) "第 " + blockNumber + " 段" else "段号未知") +
+                    when (issue.status) {
+                        IssueStatus.Fixed -> " · 已处理"
+                        IssueStatus.Ignored -> " · 已忽略"
+                        IssueStatus.Open -> ""
+                    },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            issue.message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (handled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+        )
+        if (issue.excerpt.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onLocate),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
+            ) {
+                Text(
+                    "「" + issue.excerpt + "」",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+        }
+        if (!issue.matched) {
+            Text(
+                "这句原文对不上（模型抄错或正文已改），点「定位」会跳到第 " +
+                    (if (blockNumber > 0) blockNumber.toString() else "?") + " 段",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+        if (issue.suggestion.isNotBlank()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "建议：" + issue.suggestion,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f).padding(top = 6.dp)
+                )
+                TextButton(onClick = onApply, enabled = !handled) { Text("替换") }
+            }
+        } else if (issue.advice.isNotBlank()) {
+            // 逻辑矛盾这类没法一键替换，但「怎么改」照样要说清楚
+            Text(
+                "怎么改：" + issue.advice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onLocate) { Text("定位") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = if (handled) onReopen else onIgnore) {
+                Text(if (handled) "恢复待处理" else "忽略")
             }
         }
     }

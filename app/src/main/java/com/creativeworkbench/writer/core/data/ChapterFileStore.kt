@@ -9,7 +9,12 @@ import java.io.FileOutputStream
 import java.util.zip.CRC32
 
 @Serializable
-data class Block(val id: String, val text: String)
+data class Block(
+    val id: String,
+    val text: String,
+    /** AI 生成且用户还没改过：编辑器左侧画一条色条（1.4.0）。旧文件缺字段默认 false。 */
+    val ai: Boolean = false
+)
 
 @Serializable
 data class ChapterContent(
@@ -33,7 +38,9 @@ data class JournalRecord(
     val blockId: String = "",
     val text: String = "",
     val crc32: Long = 0L,
-    val ts: Long = 0L
+    val ts: Long = 0L,
+    /** AI 段落色条的标记，回放时必须一起还原。旧 journal 缺字段默认 false。 */
+    val ai: Boolean = false
 ) {
     companion object {
         const val KIND_BLOCK = "block"
@@ -201,7 +208,9 @@ class ChapterFileStore(context: Context) {
         chaptersDir.listFiles()?.forEach { file ->
             val name = file.name
             val chapterId = name.substringBefore('.')
-            if (name.endsWith(".json.import") || name.endsWith(".journal") || name.endsWith(".json") || name.endsWith(".json.bak")) {
+            if (name.endsWith(".json.import") || name.endsWith(".journal") || name.endsWith(".journal.tmp") ||
+                name.endsWith(".json") || name.endsWith(".json.bak")
+            ) {
                 if (chapterId !in keep) runCatching { file.delete() }
             }
         }
@@ -230,6 +239,27 @@ class ChapterFileStore(context: Context) {
         }
     }
 
+    /**
+     * 截断重写：先写 .tmp 再 rename。
+     * 不能「先 clearJournal 再写」——写一半失败时旧 journal 已经没了，崩溃就只剩旧主文件。
+     */
+    fun rewriteJournal(chapterId: String, records: List<JournalRecord>) {
+        val target = journalFile(chapterId)
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        val text = records.joinToString(separator = "") { json.encodeToString(it) + "\n" }
+        FileOutputStream(tmp, false).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.delete()
+            error("journal 重写失败")
+        }
+        // rename 在 POSIX 上是原子的，但「文件名落没落盘」要 fsync 目录；掉电时否则可能两个都不在
+        fsyncDir(chaptersDir)
+    }
+
     fun readJournal(chapterId: String): List<JournalRecord> {
         val file = journalFile(chapterId)
         if (!file.exists()) return emptyList()
@@ -252,10 +282,26 @@ class ChapterFileStore(context: Context) {
         journalFile(chapterId).delete()
     }
 
+    fun journalLength(chapterId: String): Long = journalFile(chapterId).length()
+
+    fun contentLength(chapterId: String): Long = contentFile(chapterId).length()
+
+    /**
+     * 读「主文件 + journal 回放」但不落盘：备份/导出要用最新正文。
+     * 只读，不推进 revision，也不删 journal。
+     */
+    fun readWithJournal(chapterId: String): ChapterContent? {
+        val base = read(chapterId) ?: return null
+        val records = readJournal(chapterId)
+        if (records.isEmpty()) return base
+        return base.copy(blocks = JournalReplay.apply(base.blocks, records))
+    }
+
     fun delete(chapterId: String) {
         contentFile(chapterId).delete()
         backupFile(chapterId).delete()
         journalFile(chapterId).delete()
+        File(chaptersDir, chapterId + ".journal.tmp").delete()
     }
 
     fun crc32(text: String): Long {

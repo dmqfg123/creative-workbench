@@ -16,7 +16,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -24,7 +23,6 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -41,11 +39,13 @@ import com.creativeworkbench.writer.core.settings.ThemeMode
 import com.creativeworkbench.writer.ui.AppViewModel
 import com.creativeworkbench.writer.ui.design.IconAction
 import com.creativeworkbench.writer.ui.design.PageHeader
+import androidx.compose.ui.platform.LocalContext
+import com.creativeworkbench.writer.WorkbenchApp
 import com.creativeworkbench.writer.ui.design.SectionLabel
 import com.creativeworkbench.writer.ui.design.WbCard
 
 /**
- * 更多：AI、模块、数据、外观。个人工具，不做运营入口。
+ * 更多：AI、数据、外观。个人工具，不做运营入口。
  */
 @Composable
 fun MoreScreen(
@@ -53,7 +53,6 @@ fun MoreScreen(
     settings: AppSettings,
     onOpenAi: () -> Unit,
     onOpenAiHistory: () -> Unit,
-    onOpenModules: () -> Unit,
     onOpenData: () -> Unit
 ) {
     Column(
@@ -77,13 +76,6 @@ fun MoreScreen(
                 title = "调用历史",
                 desc = "最近 200 条",
                 onClick = onOpenAiHistory
-            )
-            Spacer(Modifier.height(8.dp))
-            NavRow(
-                icon = Icons.Default.Settings,
-                title = "模块与扩展",
-                desc = "笔记开关、动作包",
-                onClick = onOpenModules
             )
             Spacer(Modifier.height(8.dp))
             NavRow(
@@ -134,6 +126,25 @@ fun MoreScreen(
                         )
                     }
                 )
+                Spacer(Modifier.height(16.dp))
+                val app = LocalContext.current.applicationContext as WorkbenchApp
+                EditorPrefToggle(
+                    title = "沉浸模式",
+                    desc = "输入时收起顶栏；停 3 秒或点顶部恢复",
+                    checked = settings.aiPrefs["immersive"] != "false"
+                ) { on -> app.container.settings.rememberAiPref("immersive", on.toString()) }
+                Spacer(Modifier.height(10.dp))
+                EditorPrefToggle(
+                    title = "打字机模式",
+                    desc = "光标行保持在屏幕 40% 高度（默认关）",
+                    checked = settings.aiPrefs["typewriter"] == "true"
+                ) { on -> app.container.settings.rememberAiPref("typewriter", on.toString()) }
+                Spacer(Modifier.height(10.dp))
+                EditorPrefToggle(
+                    title = "打开章节先预览",
+                    desc = "防止误触；点一下正文才开始编辑",
+                    checked = settings.aiPrefs["preview_mode"] == "true"
+                ) { on -> app.container.settings.rememberAiPref("preview_mode", on.toString()) }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     "只作用于正文。",
@@ -163,15 +174,6 @@ fun MoreScreen(
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
-            // 「允许明文 HTTP」只在「更多 → AI 助手」里有一份（写进 AI 配置）。
-            // 这里原本还有一份写 settings 的开关，两边 prefs 不互通，点了对 AI 毫无作用。
-            SwitchRow(
-                title = "显示帧率",
-                desc = "只在编辑器生效，默认关闭",
-                checked = settings.fpsOverlay,
-                onChange = viewModel::setFpsOverlay
-            )
             Spacer(Modifier.height(40.dp))
         }
     }
@@ -258,22 +260,3 @@ private fun SegmentedRow(options: List<String>, selected: Int, onSelect: (Int) -
     }
 }
 
-@Composable
-private fun SwitchRow(title: String, desc: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium)
-            Text(
-                desc,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Switch(checked = checked, onCheckedChange = onChange)
-    }
-}

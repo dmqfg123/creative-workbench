@@ -82,9 +82,22 @@ class AiHistoryStore(context: Context) {
     private fun write(records: List<AiHistoryRecord>) {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(json.encodeToString(records))
-        if (file.exists()) file.delete()
-        tmp.renameTo(file)
+        // 先写临时文件并 fsync，再原子替换；旧实现先删旧文件，rename 失败就把 200 条历史整份清掉
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(json.encodeToString(records).toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
+        if (tmp.renameTo(file)) return
+        // 个别文件系统不支持覆盖重命名：备份旧的，换入新的，成功后再删备份
+        val backup = File(file.parentFile, file.name + ".bak")
+        if (file.exists() && !file.renameTo(backup)) {
+            runCatching { file.delete() }
+        }
+        if (!tmp.renameTo(file)) {
+            runCatching { backup.renameTo(file) }
+            return
+        }
+        runCatching { backup.delete() }
     }
 
     private companion object {

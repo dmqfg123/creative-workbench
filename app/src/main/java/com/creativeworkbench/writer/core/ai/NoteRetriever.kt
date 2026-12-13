@@ -86,9 +86,10 @@ object NoteRetriever {
             val kindBonus = when (note.kind) {
                 NoteKind.CHARACTER -> 4
                 NoteKind.WORLD -> 2
+                NoteKind.LOCATION, NoteKind.ITEM, NoteKind.ORGANIZATION -> 1
                 else -> 0
             }
-            val pinnedBonus = if (note.pinned) 8 else 0
+            val pinnedBonus = if (SettingInjector.isAlways(note)) 8 else 0
             val aliasBonus = if (MentionIndex.names(note).size > 1) 1 else 0
             val score = minOf(mentions, 3) * 10 + kindBonus + pinnedBonus + aliasBonus
             NoteCandidate(
@@ -101,7 +102,7 @@ object NoteRetriever {
         }
             .sortedWith(
                 compareByDescending<NoteCandidate> { it.score }
-                    .thenByDescending { it.note.pinned }
+                    .thenByDescending { SettingInjector.isAlways(it.note) }
                     .thenBy { it.note.title }
             )
             .take(limit)
@@ -109,7 +110,7 @@ object NoteRetriever {
 
     private fun reasonOf(note: NoteEntity, mentions: Int): String = when {
         mentions > 0 -> "本章提到 " + mentions + " 次"
-        note.pinned -> "置顶常驻"
+        SettingInjector.isAlways(note) -> "常驻"
         else -> "候选"
     }
 
@@ -286,7 +287,12 @@ class NoteSelector(private val client: AiClient) {
         candidates.forEach { candidate ->
             digest.update(candidate.note.id.toByteArray())
             digest.update(candidate.note.content.hashCode().toString().toByteArray())
-            digest.update((if (candidate.note.pinned) "1" else "0").toByteArray())
+            digest.update(
+                (
+                    candidate.note.injection + ":" + candidate.note.pinned + ":" +
+                        candidate.note.title + ":" + candidate.note.kind + ":" + candidate.note.aliases
+                    ).toByteArray()
+            )
         }
         return digest.digest().joinToString("") { "%02x".format(it) }.take(32)
     }

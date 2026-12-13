@@ -12,8 +12,13 @@ import com.creativeworkbench.writer.core.data.ChapterEntity
 import com.creativeworkbench.writer.core.data.OpenChapterResult
 import com.creativeworkbench.writer.core.data.SaveResult
 import com.creativeworkbench.writer.core.data.UpdateSource
+import com.creativeworkbench.writer.core.ai.AiIssue
+import com.creativeworkbench.writer.core.ai.IssueLocator
+import com.creativeworkbench.writer.core.ai.IssueStatus
 import com.creativeworkbench.writer.core.ai.SelectionInfo
+import com.creativeworkbench.writer.core.settings.CheckReportStore
 import com.creativeworkbench.writer.core.editor.EditCommand
+import com.creativeworkbench.writer.core.editor.Typesetter
 import com.creativeworkbench.writer.core.editor.EditEngine
 import com.creativeworkbench.writer.core.editor.UndoEntry
 import kotlinx.coroutines.Job
@@ -52,6 +57,8 @@ data class EditorUiState(
     val wordCount: Long = 0L,
     val dirty: Boolean = false,
     val saving: Boolean = false,
+    /** 保存冲突后停止自动保存：内容已进快照+journal，继续重试只会反复写快照。 */
+    val saveBlocked: Boolean = false,
     val error: String? = null,
     val loading: Boolean = true,
     val undoAvailable: Boolean = false,
@@ -60,6 +67,8 @@ data class EditorUiState(
     val caretBlockIndex: Int = 0,
     /** 光标所在段落的字数（底栏「第 N / M 段 · X 字」用）。 */
     val caretBlockChars: Int = 0,
+    /** 当前选区字数（0 = 没有选区；底栏「已选 N 字」用）。 */
+    val selectionChars: Int = 0,
     /** 撤销/段落操作后要求把光标放到这里（界面消费后清空）。 */
     val pendingCaret: Int? = null,
     /** 本章历史快照（恢复用）。 */
@@ -70,7 +79,18 @@ data class EditorUiState(
      * 放在编辑器状态里而不是 AI 面板里：面板一关/一跳转就没了，
      * 用户回头想再看一遍只能重跑一次（花钱又慢）。
      */
-    val checkIssues: List<com.creativeworkbench.writer.core.ai.AiIssue> = emptyList()
+    val checkIssues: List<AiIssue> = emptyList(),
+    /** 这一章最近一次检查的时间（0 = 没查过）。用它区分「查过，没问题」和「没查过」。 */
+    val checkReportAtMs: Long = 0L
+)
+
+/** 一条检查问题在正文里的位置（全章字符偏移）。 */
+data class CheckHit(
+    val blockIndex: Int,
+    val start: Int,
+    val end: Int,
+    /** 逐字命中；false = 靠去标点/锚点匹配到的（位置对，原文有出入）。 */
+    val exact: Boolean
 )
 
 class EditorViewModel(
@@ -78,6 +98,7 @@ class EditorViewModel(
     private val chapterId: String
 ) : AndroidViewModel(application) {
     private val repository = (application as WorkbenchApp).container.chapters
+    private val checkStore: CheckReportStore = (application as WorkbenchApp).container.checkReports
     private val _state = MutableStateFlow(EditorUiState())
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
@@ -86,6 +107,9 @@ class EditorViewModel(
     private val blockWordCounts = HashMap<String, Long>()
     private var saveJob: Job? = null
     private var maxWaitJob: Job? = null
+    private var checkReconcileJob: Job? = null
+    /** 返回键节流：连按两次不要在 900ms 内退两层。 */
+    private var leaving = false
     private var journalJob: Job? = null
     private var editVersion = 0L
     private var dirtySince = 0L
@@ -93,6 +117,8 @@ class EditorViewModel(
     private var lastAutoSnapshotAt = 0L
 
     private val openedAtMs = android.os.SystemClock.elapsedRealtime()
+    /** 打开这一章时的数据代际；导入/清空后会失效，内存正文不能再写回磁盘。 */
+    private var openedEpoch = com.creativeworkbench.writer.core.data.WriteGate.epoch
 
     init {
         load()
@@ -110,6 +136,7 @@ class EditorViewModel(
             when (loaded) {
                 is com.creativeworkbench.writer.core.data.OpenChapterResult.Ok -> {
                     val opened = loaded.opened
+                    openedEpoch = com.creativeworkbench.writer.core.data.WriteGate.epoch
                     val total = refreshWordCounts(opened.content.blocks)
                     if (com.creativeworkbench.writer.BuildConfig.DEBUG) {
                         android.util.Log.i(
@@ -118,6 +145,8 @@ class EditorViewModel(
                                 " blocks=" + opened.content.blocks.size
                         )
                     }
+                    // 上次的检查结果跟着章节回来：关面板、换章、杀进程都不用重跑（重跑要花钱）
+                    val report = runCatching { checkStore.load(chapterId) }.getOrNull()
                     _state.value = EditorUiState(
                         workId = opened.chapter.workId,
                         workTitle = repository.work(opened.chapter.workId)?.title.orEmpty(),
@@ -129,7 +158,9 @@ class EditorViewModel(
                         blocks = opened.content.blocks,
                         revision = opened.chapter.revision,
                         wordCount = total,
-                        loading = false
+                        loading = false,
+                        checkIssues = report?.issues.orEmpty(),
+                        checkReportAtMs = report?.createdAtMs ?: 0L
                     )
                 }
                 com.creativeworkbench.writer.core.data.OpenChapterResult.Missing -> {
@@ -151,6 +182,8 @@ class EditorViewModel(
      * 只在没有未保存修改时刷新，正在编辑的内容不会被覆盖。
      */
     fun refreshIfClean() {
+        // 从目录/大纲返回时把返回键节流复位（flushAndBack 走的是导航，不是 finish）
+        leaving = false
         val current = _state.value
         if (current.loading || current.dirty || current.saving) return
         viewModelScope.launch {
@@ -218,7 +251,8 @@ class EditorViewModel(
         val activeId = _state.value.activeBlockId
         val active = before.firstOrNull { it.id == activeId }
         val cursor = _state.value.cursorOffset.coerceIn(0, active?.text?.length ?: 0)
-        val inserted = paragraphs.map { Block(UUID.randomUUID().toString(), it) }
+        // AI 写的段落带 ai 标记：编辑器左侧画色条，用户改过就清掉（1.4.0）
+        val inserted = paragraphs.map { Block(UUID.randomUUID().toString(), it, ai = true) }
         val after = ArrayList<Block>(before.size + paragraphs.size + 1)
         var placed = false
         before.forEach { block ->
@@ -267,7 +301,8 @@ class EditorViewModel(
         val anchor = _state.value.activeBlockId
             ?.let { id -> before.indexOfFirst { it.id == id } }
             ?.takeIf { it >= 0 } ?: (before.size - 1)
-        val inserted = paragraphs.map { Block(UUID.randomUUID().toString(), it) }
+        // AI 写的段落带 ai 标记：编辑器左侧画色条，用户改过就清掉（1.4.0）
+        val inserted = paragraphs.map { Block(UUID.randomUUID().toString(), it, ai = true) }
         val after = before.toMutableList().apply { addAll(anchor + 1, inserted) }
         pushUndo(before.joinToString("\n") { it.text }, _state.value.cursorOffset, coalesce = false)
         _state.update {
@@ -282,6 +317,7 @@ class EditorViewModel(
             )
         }
         editVersion++
+        scheduleReconcileCheckIssues()
         markDirty(after)
         return inserted.map { it.id }
     }
@@ -295,7 +331,8 @@ class EditorViewModel(
         val text = before[index].text
         if (start < 0 || end > text.length || start > end) return false
         val newText = text.replaceRange(start, end, replacement)
-        val after = before.toMutableList().apply { this[index] = before[index].copy(text = newText) }
+        // 改写过的段先当作"AI 内容"，用户再动一下才转为自己的
+        val after = before.toMutableList().apply { this[index] = before[index].copy(text = newText, ai = true) }
         // 撤销栈只能有一套：以前压进 undoStack（没人读），撤销时反而吃掉用户刚打的字
         pushUndo(before.joinToString("\n") { it.text }, _state.value.cursorOffset, coalesce = false)
         // 段内偏移换算成全章偏移，否则改完立刻「删段/插段」会作用到别的段落
@@ -348,7 +385,12 @@ class EditorViewModel(
         val before = bodyText()
         if (before == newText) return
         pushUndo(before, _state.value.cursorOffset)
-        val blocks = reblock(newText, _state.value.blocks)
+        val oldBlocks = _state.value.blocks
+        val blocks = reblock(newText, oldBlocks).map { block ->
+            val old = oldBlocks.firstOrNull { it.id == block.id }
+            // 文本没变的段保留 AI 标记；被改过的段清除（用户动手 = 这段是我的了）
+            if (old != null && old.ai && old.text == block.text) block.copy(ai = true) else block.copy(ai = false)
+        }
         recomputeCounts(blocks)
         _state.update {
             it.copy(
@@ -362,17 +404,85 @@ class EditorViewModel(
             )
         }
         editVersion++
-        // 改完字顺手清理「原文已经不存在」的检查项：列表不会越用越脏
-        pruneCheckIssues()
+        // 改完字顺手同步检查清单：改掉的标「已处理」，撤销回来再变回待处理
+        scheduleReconcileCheckIssues()
         markDirty(blocks)
     }
 
     /** 光标移动：更新 AI 用的锚点段落与底栏段号。 */
+    /** 光标所在段落下标：按块的累计长度算，别再对整章做 take().count()（选区拖动时每帧一次）。 */
+    private fun blockIndexAt(caret: Int, blocks: List<Block>): Int {
+        var offset = 0
+        for (i in blocks.indices) {
+            val end = offset + blocks[i].text.length
+            if (caret <= end) return i
+            offset = end + 1
+        }
+        return (blocks.size - 1).coerceAtLeast(0)
+    }
+
+    /** 选区变化：底栏显示「已选 N 字」。选区里的字数按引擎口径（不计标点空格）。 */
+    fun onSelectionChanged(start: Int, end: Int) {
+        val text = bodyText()
+        val s = start.coerceIn(0, text.length)
+        val e = end.coerceIn(0, text.length)
+        val chars = if (e > s) {
+            repository.countWords(listOf(Block("selection", text.substring(s, e)))).toInt()
+        } else 0
+        val blocks = _state.value.blocks
+        val index = blockIndexAt(s, blocks)
+        val block = blocks.getOrNull(index)
+        // 一次 update 把光标与选区一起写掉：拆两次会触发两轮重组，选区拖动更黏
+        if (chars == _state.value.selectionChars && s == _state.value.cursorOffset) return
+        _state.update {
+            it.copy(
+                cursorOffset = s,
+                caretBlockIndex = index,
+                caretBlockChars = block?.text?.length ?: 0,
+                activeBlockId = block?.id,
+                selectionChars = chars
+            )
+        }
+    }
+
+    /** AI 段落范围（全章字符偏移）：BodyEditor 用它画左侧色条。 */
+    fun aiRanges(): List<IntRange> {
+        val blocks = _state.value.blocks
+        if (blocks.none { it.ai }) return emptyList()
+        val out = ArrayList<IntRange>(blocks.size)
+        var offset = 0
+        blocks.forEachIndexed { index, block ->
+            if (block.ai) out.add(offset until (offset + block.text.length))
+            offset += block.text.length
+            if (index != blocks.lastIndex) offset += 1 // joinToString("\n")
+        }
+        return out
+    }
+
+    /** 一键排版：只动空白与标点，作为一次可撤销操作。 */
+    fun applyTypeset(options: Typesetter.Options = Typesetter.Options()) {
+        val before = bodyText()
+        val after = Typesetter.format(before, options)
+        if (after == before) return
+        pushUndo(before, _state.value.cursorOffset)
+        val blocks = reblock(after, _state.value.blocks)
+        recomputeCounts(blocks)
+        _state.update {
+            it.copy(
+                blocks = blocks,
+                wordCount = blockWordCounts.values.sum(),
+                dirty = true,
+                error = null,
+                undoAvailable = textUndo.isNotEmpty()
+            )
+        }
+    }
+
     fun onCaretMoved(offset: Int) {
         val text = bodyText()
         val caret = offset.coerceIn(0, text.length)
-        val index = text.take(caret).count { it == '\n' }
         val blocks = _state.value.blocks
+        val index = blockIndexAt(caret, blocks)
         val block = blocks.getOrNull(index)
         _state.update {
             it.copy(
@@ -470,6 +580,7 @@ class EditorViewModel(
             )
         }
         editVersion++
+        scheduleReconcileCheckIssues()
         markDirty(blocks)
     }
 
@@ -479,12 +590,10 @@ class EditorViewModel(
         val used = HashSet<String>()
         return parts.mapIndexed { index, part ->
             val candidate = old.getOrNull(index)
-            val id = if (candidate != null && candidate.text == part && used.add(candidate.id)) {
-                candidate.id
-            } else {
-                UUID.randomUUID().toString()
-            }
-            Block(id, part)
+            val reuse = candidate != null && candidate.text == part && used.add(candidate.id)
+            val id = if (reuse) candidate!!.id else UUID.randomUUID().toString()
+            // 沿用旧段的 AI 色条标记：原来重建 Block 时把它丢了，排版后色条凭空消失
+            Block(id, part, if (reuse) candidate!!.ai else false)
         }
     }
 
@@ -508,75 +617,133 @@ class EditorViewModel(
         return digest.digest().joinToString("") { "%02x".format(it) }.take(32)
     }
 
-    /** 检查结果落地：面板关掉也还在（存在编辑器状态里）。 */
-    fun setCheckIssues(issues: List<com.creativeworkbench.writer.core.ai.AiIssue>) {
-        _state.update { it.copy(checkIssues = issues) }
+    /**
+     * 一次检查的结果落地。
+     *
+     * 三件事：逐条验证 excerpt 能不能在正文里找到（matched）、重置为待处理、按章落盘。
+     * 结果**不再只活在内存里**——关面板、换章、杀进程回来都还在（这次检查花了钱）。
+     */
+    fun setCheckIssues(issues: List<AiIssue>) {
+        val blocks = _state.value.blocks
+        // 逐条验证要跑相似度匹配：整章 1.5 万字时放着主线程做会卡一下，丢到后台算
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            val verified = issues.map { issue ->
+                issue.copy(
+                    status = IssueStatus.Open,
+                    matched = IssueLocator.locate(blocks, issue) != null
+                )
+            }
+            val at = System.currentTimeMillis()
+            _state.update { it.copy(checkIssues = verified, checkReportAtMs = at) }
+            runCatching { checkStore.save(chapterId, verified, at) }
+        }
     }
 
-    fun clearCheckIssues() = _state.update { it.copy(checkIssues = emptyList()) }
+    fun clearCheckIssues() {
+        _state.update { it.copy(checkIssues = emptyList(), checkReportAtMs = 0L) }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { checkStore.clear(chapterId) }
+        }
+    }
+
+    fun ignoreIssue(issue: AiIssue) = setIssueStatus(issue, IssueStatus.Ignored)
+
+    fun reopenIssue(issue: AiIssue) = setIssueStatus(issue, IssueStatus.Open)
+
+    private fun setIssueStatus(issue: AiIssue, status: IssueStatus) {
+        val next = _state.value.checkIssues.map { if (it.key == issue.key) it.copy(status = status) else it }
+        _state.update { it.copy(checkIssues = next) }
+        persistCheck()
+    }
+
+    private fun persistCheck() {
+        val at = _state.value.checkReportAtMs.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val issues = _state.value.checkIssues
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { checkStore.save(chapterId, issues, at) }
+        }
+    }
 
     /**
-     * 把 AI 给的 blockId 解析成段落下标。
+     * 这条问题在正文里的位置。
      *
-     * 「检查」的正文里带 [[bN]] 标记，模型经常直接把 "bN" 当 blockId 回给我们；
-     * 而真实段落 id 是 UUID。两种都要认，否则「点一条跳过去」永远是空的（老 bug）。
+     * 定位顺序（见 IssueLocator）：逐字 → 去标点 → 锚点；blockId 只决定「先在哪一段找」。
+     * 老实现死认 blockId，模型回 b5 而段落 id 是 UUID，于是「点一条」永远没反应。
      */
-    private fun blockIndexFor(blockId: String): Int {
+    fun locateIssue(issue: AiIssue, fuzzy: Boolean = true): CheckHit? {
         val blocks = _state.value.blocks
-        val direct = blocks.indexOfFirst { it.id == blockId }
-        if (direct >= 0) return direct
-        val match = Regex("^b(\\d+)$").find(blockId.trim()) ?: return -1
-        val index = match.groupValues[1].toIntOrNull() ?: return -1
-        return if (index in blocks.indices) index else -1
+        val found = IssueLocator.locate(blocks, issue, fuzzy) ?: return null
+        val start = IssueLocator.globalOffset(blocks, found.blockIndex, found.start)
+        val end = IssueLocator.globalOffset(blocks, found.blockIndex, found.end)
+        return CheckHit(found.blockIndex, start, end, found.exact)
     }
 
-    /** 这条问题在全文里的字符区间（用来选中原文）；找不到返回 null。 */
-    fun issueRange(issue: com.creativeworkbench.writer.core.ai.AiIssue): Pair<Int, Int>? {
+    /** 这条问题所在段号（1 起）；定位不到时按 blockId 推，仍然推不出来返回 0。 */
+    fun issueBlockNumber(issue: AiIssue): Int {
         val blocks = _state.value.blocks
-        val index = blockIndexFor(issue.blockId)
-        if (index < 0) return null
-        val local = blocks[index].text.indexOf(issue.excerpt)
-        if (local < 0) return null
-        val base = blocks.take(index).sumOf { it.text.length + 1 }
-        return (base + local) to (base + local + issue.excerpt.length)
+        // 列表只要段号：不做模糊匹配（2 万字章节打开列表时会在组合期滑窗，卡首帧）
+        val index = locateIssue(issue, fuzzy = false)?.blockIndex
+            ?: IssueLocator.indexOfBlock(blocks, issue.blockId)
+        return index + 1
     }
 
-    /** 直接采纳某条建议：把原文片段替换成 suggestion，改完从列表里移除。 */
-    fun applyIssueSuggestion(issue: com.creativeworkbench.writer.core.ai.AiIssue): Boolean {
+    /** 采纳某条建议：把原文片段替换成 suggestion，并标成已处理（不是从列表里删掉）。 */
+    fun applyIssueSuggestion(issue: AiIssue): Boolean {
         if (issue.suggestion.isBlank()) return false
         val blocks = _state.value.blocks
-        val index = blockIndexFor(issue.blockId)
-        if (index < 0) return false
-        val text = blocks[index].text
-        val local = text.indexOf(issue.excerpt)
-        if (local < 0) {
-            // 原文已经改了（用户自己改过或被别的建议改过）：这条自动作废
-            _state.update { it.copy(checkIssues = it.checkIssues.filterNot { i -> i === issue }) }
-            return false
-        }
-        val ok = applyAiRewrite(issue.blockId, local, local + issue.excerpt.length, issue.suggestion)
-        if (ok) {
-            _state.update { it.copy(checkIssues = it.checkIssues.filterNot { i -> i === issue }) }
-        }
+        val found = IssueLocator.locate(blocks, issue) ?: return false
+        val blockId = blocks[found.blockIndex].id
+        val ok = applyAiRewrite(blockId, found.start, found.end, issue.suggestion)
+        if (ok) setIssueStatus(issue, IssueStatus.Fixed)
         return ok
     }
 
-    /** 文字改动后，把「原文片段已经不存在」的问题自动剔除，避免列表越用越脏。 */
-    private fun pruneCheckIssues() {
+    /**
+     * 正文改动后同步问题清单（抄 Grammarly 的「清单跟着改动收敛」）：
+     * 片段被改掉 → 自动标成「已处理」而不是让它凭空消失；撤销回来又能变回待处理。
+     * 开头先用便宜的 contains 判断，绝大多数按键走不到归一化匹配。
+     */
+    /** 输入/撤销/恢复后 350ms 再收敛一次：不在每次按键的主线程上做全文匹配。 */
+    private fun scheduleReconcileCheckIssues() {
         if (_state.value.checkIssues.isEmpty()) return
-        val blocks = _state.value.blocks.associateBy { it.id }
-        val alive = _state.value.checkIssues.filter { issue ->
-            blocks[issue.blockId]?.text?.contains(issue.excerpt) == true
+        checkReconcileJob?.cancel()
+        checkReconcileJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            delay(350)
+            reconcileCheckIssues()
         }
-        if (alive.size != _state.value.checkIssues.size) {
-            _state.update { it.copy(checkIssues = alive) }
+    }
+
+    private fun reconcileCheckIssues() {
+        val issues = _state.value.checkIssues
+        if (issues.isEmpty()) return
+        val blocks = _state.value.blocks
+        var changed = false
+        val next = issues.map { issue ->
+            if (!issue.matched) return@map issue
+            // 便宜路径：原样还在就跳过；不在时才做（非模糊的）定位，确认不是标点差异
+            val present = blocks.any { it.text.contains(issue.excerpt) }
+            when (issue.status) {
+                IssueStatus.Open -> if (!present && IssueLocator.locate(blocks, issue, fuzzy = false) == null) {
+                    changed = true
+                    issue.copy(status = IssueStatus.Fixed)
+                } else issue
+                IssueStatus.Fixed -> if (present) {
+                    changed = true
+                    issue.copy(status = IssueStatus.Open)
+                } else issue
+                IssueStatus.Ignored -> issue
+            }
+        }
+        if (changed) {
+            _state.update { it.copy(checkIssues = next) }
+            persistCheck()
         }
     }
 
     /** 从 AI「检查结果」跳到某一段：把光标定位到段首并让编辑器滚过去。 */
     fun jumpToBlock(blockId: String) {
         val blocks = _state.value.blocks
-        val index = blockIndexFor(blockId)
+        val index = IssueLocator.indexOfBlock(blocks, blockId)
         if (index < 0) return
         val offset = blocks.take(index).sumOf { it.text.length + 1 }
         _state.update {
@@ -630,6 +797,7 @@ class EditorViewModel(
                 )
             }
             editVersion++
+            scheduleReconcileCheckIssues()
             markDirty(blocks)
         }
     }
@@ -643,7 +811,8 @@ class EditorViewModel(
         val oldCount = blockWordCounts[blockId] ?: oldBlock?.let { repository.countWords(listOf(it)) } ?: 0L
         val newCount = repository.countWords(listOf(Block(blockId, text)))
         blockWordCounts[blockId] = newCount
-        val blocks = _state.value.blocks.map { if (it.id == blockId) it.copy(text = text) else it }
+        // 用户亲手改过的段：AI 标记消失（这是"这段是我的"的唯一判据）
+        val blocks = _state.value.blocks.map { if (it.id == blockId) it.copy(text = text, ai = false) else it }
         val total = (_state.value.wordCount - oldCount + newCount).coerceAtLeast(0L)
         _state.update {
             it.copy(
@@ -717,7 +886,7 @@ class EditorViewModel(
      */
     fun createNextChapter(onCreated: (String) -> Unit) {
         viewModelScope.launch {
-            runCatching { repository.appendJournalBlocks(chapterId, _state.value.blocks) }
+            runCatching { repository.appendJournalBlocks(chapterId, _state.value.blocks, openedEpoch) }
             withTimeoutOrNull(900) { runCatching { persistNoteNow(); saveNow() } }
             val workId = _state.value.workId.ifBlank {
                 _state.value.chapters.firstOrNull { it.id == chapterId }?.workId.orEmpty()
@@ -735,7 +904,7 @@ class EditorViewModel(
     /** 编辑器内换章前先落盘：备注与正文都存住再跳。 */
     fun flushThen(action: () -> Unit) {
         viewModelScope.launch {
-            runCatching { repository.appendJournalBlocks(chapterId, _state.value.blocks) }
+            runCatching { repository.appendJournalBlocks(chapterId, _state.value.blocks, openedEpoch) }
             withTimeoutOrNull(900) {
                 runCatching {
                     persistNoteNow()
@@ -831,6 +1000,7 @@ class EditorViewModel(
         }
         lastUndoAt = 0L
         editVersion++
+        scheduleReconcileCheckIssues()
         markDirty(blocks)
     }
 
@@ -844,9 +1014,11 @@ class EditorViewModel(
      * 正文还有 journal 兜底，不能拿「可能丢掉最后一句」换「页面出不去」。
      */
     fun flushAndBack(onDone: () -> Unit) {
+        if (leaving) return
+        leaving = true
         viewModelScope.launch {
             // 先把正文塞进 journal：即使 saveChapter 被超时打断，重开也能从 journal 回放。
-            runCatching { repository.appendJournalBlocks(chapterId, _state.value.blocks) }
+            runCatching { repository.appendJournalBlocks(chapterId, _state.value.blocks, openedEpoch) }
             withTimeoutOrNull(900) {
                 runCatching {
                     persistNoteNow()
@@ -891,17 +1063,24 @@ class EditorViewModel(
         journalJob?.cancel()
         journalJob = viewModelScope.launch {
             delay(250)
-            repository.appendJournalBlocks(chapterId, blocks)
+            repository.appendJournalBlocks(chapterId, blocks, openedEpoch)
         }
+        // 冲突态下只留 journal，不再定时重试保存（否则每次按键都会再写一份整章快照）
+        if (_state.value.saveBlocked) return
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
             delay(1500)
             saveNow()
         }
-        if (maxWaitJob == null) {
+        // 用 isActive 判断是否已排期：Job 跑完引用还在，用「== null」会导致 10 秒兜底只生效一次
+        if (maxWaitJob?.isActive != true) {
             maxWaitJob = viewModelScope.launch {
-                delay(10000)
-                if (_state.value.dirty) saveNow()
+                try {
+                    delay(10000)
+                    if (_state.value.dirty) saveNow()
+                } finally {
+                    maxWaitJob = null
+                }
             }
         }
     }
@@ -916,7 +1095,7 @@ class EditorViewModel(
 
     private suspend fun saveNowLocked(attempt: Int = 0) {
         val snapshot = _state.value
-        if (!snapshot.dirty) return
+        if (!snapshot.dirty || snapshot.saveBlocked) return
         val version = editVersion
         // 保存前顺手留一份历史（5 分钟一次）：误删/误操作/崩溃后能回滚
         val snapshotNow = System.currentTimeMillis()
@@ -926,7 +1105,7 @@ class EditorViewModel(
         }
         _state.update { it.copy(saving = true) }
         val saved = runCatching {
-            repository.saveChapter(chapterId, snapshot.blocks, snapshot.revision, UpdateSource.UserInput)
+            repository.saveChapter(chapterId, snapshot.blocks, snapshot.revision, UpdateSource.UserInput, openedEpoch)
         }.getOrElse { error ->
             _state.update {
                 it.copy(
@@ -944,7 +1123,8 @@ class EditorViewModel(
                         revision = saved.revision,
                         wordCount = saved.wordCount,
                         saving = false,
-                        dirty = stillDirty
+                        dirty = stillDirty,
+                        saveBlocked = false
                     )
                 }
                 if (!stillDirty) {
@@ -966,14 +1146,35 @@ class EditorViewModel(
                 // AI 刚追加到正文的段落整段覆盖掉（工具写入用的也是 saveChapter）。
                 // 现在：先留一份本章快照，再报错让用户重开这一章，绝不盲写。
                 runCatching { repository.saveSnapshot(chapterId, snapshot.blocks) }
+                // 停止自动保存：内容已经进了快照 + journal，再重试只会每次按键都写一份快照
+                saveJob?.cancel()
+                maxWaitJob?.cancel()
+                maxWaitJob = null
+                dirtySince = 0L
                 _state.update {
                     it.copy(
                         saving = false,
+                        dirty = false,
+                        saveBlocked = true,
                         error = "这一章在别处被改过（可能是 AI 写入或恢复）。已为你留了一份本章快照；重开这一章可看到最新内容。"
                     )
                 }
                 Breadcrumbs.record("保存冲突：磁盘 revision 已变，保留快照并停止自动保存")
-                _state.update { it.copy(saving = false, error = "内容已变化，保存被拒绝（重开这一章可恢复）") }
+            }
+            SaveResult.Stale -> {
+                // 数据被导入/清空整包换过：内存里这章属于上一套数据，写回去就是覆盖别人的备份。
+                // 内容和 journal 都停在这一步，提示用户重新打开（磁盘上是导入后的正文）。
+                saveJob?.cancel()
+                maxWaitJob?.cancel()
+                maxWaitJob = null
+                _state.update {
+                    it.copy(
+                        saving = false,
+                        saveBlocked = true,
+                        error = "数据已从备份恢复或被清空，这一章停止了自动保存。请返回目录重新打开。"
+                    )
+                }
+                Breadcrumbs.record("保存被拒：数据代际已变（导入/清空），已停止自动保存")
             }
             SaveResult.NotFound -> {
                 _state.update { it.copy(saving = false, error = "章节不存在") }

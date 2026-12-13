@@ -48,13 +48,24 @@ object AiFailure {
         code == 408 || code == 429 || code in 500..599
 
     fun isRetryable(error: Throwable): Boolean {
+        if (error is kotlinx.coroutines.CancellationException) return false
         val message = (error.message ?: "").lowercase()
         // 主动取消不是失败，绝不能重试：否则用户点了「停止」它又发一遍
         if (message.contains("canceled") || message.contains("cancelled")) return false
-        return true
+        // 白名单：只有 IO/网络类异常才值得重试。客户端 bug（非法参数、JSON 解析、
+        // 状态异常）重试 5 次只会多等，还可能重复计费。
+        return error is java.io.IOException || error is javax.net.ssl.SSLException
     }
 
-    /** Retry-After 只认秒数（HTTP 日期格式在移动端几乎不会出现，真出现就退回本地退避）。 */
-    fun retryAfterMs(header: String?): Long? =
-        header?.trim()?.toLongOrNull()?.takeIf { it in 0..120 }?.times(1000L)
+    /** Retry-After：秒数或 RFC 1123 HTTP-date；超出 120 秒按服务端要求太久，退回本地退避。 */
+    fun retryAfterMs(header: String?): Long? {
+        val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        value.toLongOrNull()?.takeIf { it in 0..120 }?.let { return it * 1000L }
+        val at = runCatching {
+            java.time.Instant.from(
+                java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.parse(value)
+            )
+        }.getOrNull() ?: return null
+        return (at.toEpochMilli() - System.currentTimeMillis()).takeIf { it in 1L..120_000L }
+    }
 }

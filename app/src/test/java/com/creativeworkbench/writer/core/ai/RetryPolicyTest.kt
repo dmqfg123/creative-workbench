@@ -62,4 +62,22 @@ class RetryPolicyTest {
         // 超过两分钟的服务端要求不接受，退回本地退避
         assertEquals(null, AiFailure.retryAfterMs("9999"))
     }
+
+    @Test
+    fun onlyNetworkErrorsAreRetried() {
+        // 客户端 bug 重试 5 次只会多等，还可能重复计费（2026-12-13 修复）
+        assertFalse(AiFailure.isRetryable(IllegalArgumentException("bad argument")))
+        assertFalse(AiFailure.isRetryable(IllegalStateException("bad state")))
+        assertTrue(AiFailure.isRetryable(java.net.SocketTimeoutException("timeout")))
+        assertTrue(AiFailure.isRetryable(javax.net.ssl.SSLException("ssl handshake failed")))
+    }
+
+    @Test
+    fun retryAfterAcceptsHttpDate() {
+        val at = java.time.Instant.now().plusSeconds(20)
+        val header = java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
+            .format(at.atZone(java.time.ZoneOffset.UTC))
+        val ms = AiFailure.retryAfterMs(header)
+        assertTrue("HTTP-date 应解析出约 20 秒，实际 " + ms, ms != null && ms in 18_000..20_999)
+    }
 }

@@ -28,6 +28,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,8 +48,10 @@ import com.creativeworkbench.writer.ui.design.GhostButton
 import com.creativeworkbench.writer.ui.design.IconAction
 import com.creativeworkbench.writer.ui.design.PillButton
 import com.creativeworkbench.writer.ui.design.SectionLabel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -68,7 +71,7 @@ fun DataSettingsScreen(onBack: () -> Unit) {
     var localFiles by remember { mutableStateOf(listOf<java.io.File>()) }
     var crashFiles by remember { mutableStateOf(listOf<java.io.File>()) }
     var lastBackup by remember { mutableStateOf(app.container.settings.settings.value.lastBackupAt) }
-    var noteCount by remember { mutableStateOf(0) }
+    var noteCount by remember { mutableIntStateOf(0) }
     var lastSafAt by remember { mutableStateOf(app.container.settings.settings.value.lastSafBackupAt) }
     var workPicker by remember { mutableStateOf(false) }
     var exportTarget by remember { mutableStateOf<WorkEntity?>(null) }
@@ -81,13 +84,15 @@ fun DataSettingsScreen(onBack: () -> Unit) {
     var confirmIncludeKey by remember { mutableStateOf(false) }
     var pendingImport by remember { mutableStateOf<BackupBundle?>(null) }
     var pendingRestore by remember { mutableStateOf<java.io.File?>(null) }
-    var pendingPlugins by remember { mutableStateOf<Map<String, ByteArray>>(emptyMap()) }
 
     LaunchedEffect(Unit) {
-        works = container.database.workDao().observeAll().first()
-        localFiles = backup.localBackups()
-        crashFiles = CrashLogger.list(context)
-        noteCount = container.notes.count()
+        // 目录列举/stat 是阻塞 IO：不要在组合作用域的主线程上做
+        withContext(Dispatchers.IO) {
+            works = container.database.workDao().observeAll().first()
+            localFiles = backup.localBackups()
+            crashFiles = CrashLogger.list(context)
+            noteCount = container.notes.count()
+        }
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -120,18 +125,6 @@ fun DataSettingsScreen(onBack: () -> Unit) {
         }
     }
 
-    val zipExportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val result = backup.exportBundleZip(uri, includeApiKey = includeKey)
-                val message = if (result.isSuccess) "迁移包已导出" else "导出失败：" + result.exceptionOrNull()?.message
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -142,7 +135,6 @@ fun DataSettingsScreen(onBack: () -> Unit) {
                     Toast.makeText(context, imported.error ?: "读取失败", Toast.LENGTH_LONG).show()
                 } else {
                     // 先让用户看清要导入多少，再整包替换
-                    pendingPlugins = imported.plugins
                     pendingImport = imported.bundle
                 }
             }
@@ -256,14 +248,6 @@ fun DataSettingsScreen(onBack: () -> Unit) {
                         exportLauncher.launch("雨刮模拟器备份.json.gz")
                     }
                 ),
-                SheetAction(
-                    label = "整机迁移包（.zip）",
-                    description = "备份 + 动作包，换机整包搬",
-                    onClick = {
-                        showExportPicker = false
-                        zipExportLauncher.launch("雨刮模拟器-迁移包.zip")
-                    }
-                )
             ),
             onDismiss = { showExportPicker = false }
         )
@@ -287,12 +271,9 @@ fun DataSettingsScreen(onBack: () -> Unit) {
                     scope.launch {
                         when (val result = backup.importReplace(target)) {
                             is ImportResult.Ok -> {
-                                val pluginCount = backup.applyImportedPlugins(pendingPlugins)
-                                pendingPlugins = emptyMap()
                                 Toast.makeText(
                                     context,
-                                    "已恢复 " + result.preview.works + " 部作品 / " + result.preview.notes + " 条笔记" +
-                                        if (pluginCount > 0) " · 动作包 " + pluginCount + " 个文件" else "",
+                                    "已恢复 " + result.preview.works + " 部作品 / " + result.preview.notes + " 条笔记",
                                     Toast.LENGTH_LONG
                                 ).show()
                                 works = container.database.workDao().observeAll().first()
@@ -369,7 +350,7 @@ fun DataSettingsScreen(onBack: () -> Unit) {
             title = { Text("用这份备份替换全部数据？") },
             text = {
                 Text(
-                    "「" + file.name + "」会替换全部作品、章节、笔记与设置（动作包除外）。" +
+                    "「" + file.name + "」会替换全部作品、章节、笔记与设置。" +
                         "替换前自动备份，只有一次可回退。"
                 )
             },

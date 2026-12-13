@@ -15,7 +15,11 @@ object JournalReplay {
     fun apply(base: List<Block>, records: List<JournalRecord>): List<Block> {
         if (records.isEmpty()) return base
         val texts = LinkedHashMap<String, String>()
-        base.forEach { texts[it.id] = it.text }
+        val flags = LinkedHashMap<String, Boolean>()
+        base.forEach {
+            texts[it.id] = it.text
+            flags[it.id] = it.ai
+        }
         var order: List<String> = base.map { it.id }
         var sawLayout = false
         records.sortedBy { it.seq }.forEach { record ->
@@ -24,13 +28,16 @@ object JournalReplay {
                     order = record.order
                     sawLayout = true
                 }
-                else -> if (record.blockId.isNotEmpty()) texts[record.blockId] = record.text
+                else -> if (record.blockId.isNotEmpty()) {
+                    texts[record.blockId] = record.text
+                    flags[record.blockId] = record.ai
+                }
             }
         }
-        val rebuilt = order.mapNotNull { id -> texts[id]?.let { Block(id, it) } }.toMutableList()
+        val rebuilt = order.mapNotNull { id -> texts[id]?.let { Block(id, it, flags[id] ?: false) } }.toMutableList()
         if (!sawLayout) {
             texts.forEach { (id, text) ->
-                if (rebuilt.none { it.id == id }) rebuilt.add(Block(id, text))
+                if (rebuilt.none { it.id == id }) rebuilt.add(Block(id, text, flags[id] ?: false))
             }
         }
         if (rebuilt.isEmpty()) rebuilt.add(Block(UUID.randomUUID().toString(), ""))

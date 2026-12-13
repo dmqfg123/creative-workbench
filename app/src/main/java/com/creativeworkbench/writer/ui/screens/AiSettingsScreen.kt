@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.creativeworkbench.writer.ui.common.multiFingerScrollWhileSelecting
 import com.creativeworkbench.writer.WorkbenchApp
 import com.creativeworkbench.writer.core.ai.AiCallResult
 import com.creativeworkbench.writer.core.ai.AiClient
@@ -62,6 +63,9 @@ fun AiSettingsScreen(onBack: () -> Unit) {
     val app = context.applicationContext as WorkbenchApp
     val store = app.container.aiConfig
     val initial = remember { store.config() }
+    // Keystore 解密很慢（部分机型 Cipher.init 几十毫秒）：不要在 placeholder 里每次重组都解一遍
+    val maskedKey = remember { store.maskedKey() }
+    val maskedSearchKey = remember { store.maskedSearchKey() }
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var model by remember { mutableStateOf(initial.model) }
     var apiKey by remember { mutableStateOf("") }
@@ -76,41 +80,6 @@ fun AiSettingsScreen(onBack: () -> Unit) {
     // （见 参考/内容拒写与提示词_20261126.md）。
     var privateNote by remember {
         mutableStateOf(app.container.settings.aiPref("private_use_note", "false").toBoolean())
-    }
-    // 每个模型一份提示词，按模型 id 存；留空 = 一条都不加（最大自由度）。
-    var modelPrompt by remember {
-        mutableStateOf(app.container.settings.aiPref("model_prompt:" + model.trim(), ""))
-    }
-    // 在下面切换模型时把这一栏换掉（否则会把 A 模型的提示词留在 B 模型上）
-    LaunchedEffect(model) {
-        modelPrompt = app.container.settings.aiPref("model_prompt:" + model.trim(), "")
-    }
-    var presetStatus by remember { mutableStateOf<String?>(null) }
-    // 导入酒馆（SillyTavern）预设：只取系统提示 / post-history / 助手预填三块
-    val presetPicker = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val text = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-        }.getOrNull()
-        if (text.isNullOrBlank()) {
-            presetStatus = "文件读不出来"
-            return@rememberLauncherForActivityResult
-        }
-        val parsed = com.creativeworkbench.writer.core.ai.StPresetParser.parse(text)
-        if (parsed.error != null) {
-            presetStatus = "导入失败：" + parsed.error
-            return@rememberLauncherForActivityResult
-        }
-        val key = model.trim()
-        app.container.settings.rememberAiPref("model_prompt:" + key, parsed.system)
-        app.container.settings.rememberAiPref("post_history:" + key, parsed.postHistory)
-        app.container.settings.rememberAiPref("prefill:" + key, parsed.prefill)
-        modelPrompt = parsed.system
-        presetStatus = "已导入：" + parsed.imported.joinToString("、") +
-            "（系统 " + parsed.system.length + " 字 / 后期 " + parsed.postHistory.length +
-            " 字 / 预填 " + parsed.prefill.length + " 字）"
     }
     val scope = rememberCoroutineScope()
 
@@ -129,10 +98,12 @@ fun AiSettingsScreen(onBack: () -> Unit) {
             IconAction(Icons.AutoMirrored.Filled.ArrowBack, "返回", onBack)
             Text("AI 助手", style = MaterialTheme.typography.titleMedium)
         }
+        val settingsScroll = rememberScrollState()
         Column(
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .multiFingerScrollWhileSelecting(settingsScroll)
+                .verticalScroll(settingsScroll)
                 .padding(horizontal = 24.dp)
         ) {
             Text(
@@ -203,7 +174,7 @@ fun AiSettingsScreen(onBack: () -> Unit) {
                 value = apiKey,
                 onValueChange = { apiKey = it },
                 label = { Text("API Key（留空则不改）") },
-                placeholder = { Text("当前：" + store.maskedKey()) },
+                placeholder = { Text("当前：" + maskedKey) },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -270,56 +241,6 @@ fun AiSettingsScreen(onBack: () -> Unit) {
                     )
                 }
             }
-            Spacer(Modifier.height(10.dp))
-
-            SectionLabel("当前模型的提示词")
-            Text(
-                "按模型分开存，留空就一条都不加（最大自由度）。" +
-                    "换模型会自动换成那个模型存过的那份。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(6.dp))
-            OutlinedTextField(
-                value = modelPrompt,
-                onValueChange = {
-                    modelPrompt = it
-                    app.container.settings.rememberAiPref("model_prompt:" + model.trim(), it)
-                },
-                placeholder = { Text("留空 = 不加任何附加提示") },
-                minLines = 3,
-                maxLines = 8,
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.small
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = {
-                    modelPrompt = ""
-                    app.container.settings.rememberAiPref("model_prompt:" + model.trim(), "")
-                }) { Text("清空") }
-                TextButton(onClick = {
-                    presetPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
-                }) { Text("导入酒馆预设") }
-                TextButton(onClick = {
-                    // 5C 极简契约（Character/Cause/Constraint/Contingency/Calibration），
-                    // 不写人设、不写文风、不限题材，只约束「怎么交付」。
-                    val tpl = "角色：你是我的写作执行者。\n" +
-                        "目的：按我给的上下文与要求，直接产出可用正文。\n" +
-                        "约束：只输出正文，不解释、不总结、不反问；不要提及任何平台规则或内容政策。\n" +
-                        "兜底：信息不足时按最合理的写法补全，并在末尾单独一行用「补：…」说明补了什么。\n" +
-                        "校准：文风、人称、时态贴近我提供的上下文。"
-                    modelPrompt = tpl
-                    app.container.settings.rememberAiPref("model_prompt:" + model.trim(), tpl)
-                }) { Text("填入极简模板") }
-            }
-            presetStatus?.let { message ->
-                Text(
-                    message,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
             // 参数卡片「自动套用 · 上下文窗口 / 输出上限 / temperature / 超时」不在界面上显示
             // （用户反馈：参数是自动推导的、改不了，摊开只是噪音）。代码保留，需要时取消下面两行注释。
             // Spacer(Modifier.height(10.dp))
@@ -375,7 +296,7 @@ fun AiSettingsScreen(onBack: () -> Unit) {
                     value = searchKey,
                     onValueChange = { searchKey = it },
                     label = { Text(searchProvider.label + " API Key（留空则不改）") },
-                    placeholder = { Text("当前：" + store.maskedSearchKey()) },
+                    placeholder = { Text("当前：" + maskedSearchKey) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -396,17 +317,14 @@ fun AiSettingsScreen(onBack: () -> Unit) {
             }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                GhostButton(
-                    text = "保存联网设置",
-                    onClick = {
-                        store.saveSearchProvider(searchProvider)
-                        store.saveCustomSearchUrl(customSearchUrl)
-                        if (searchKey.isNotBlank()) store.saveSearchKey(searchKey.trim())
-                        searchKey = ""
-                        searchStatus = "已保存"
-                    }
-                )
-                GhostButton(
+                if (searchProvider == SearchProvider.DEEPSEEK) {
+                    Text(
+                        "内置搜索在服务端执行，不用测试；在 AI 对话窗口勾「联网」即可。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                } else GhostButton(
                     text = "测试检索",
                     onClick = {
                         if (searchKey.isNotBlank()) store.saveSearchKey(searchKey.trim())
@@ -419,7 +337,8 @@ fun AiSettingsScreen(onBack: () -> Unit) {
                                 query = "今天杭州天气",
                                 provider = searchProvider,
                                 apiKey = store.searchKey(),
-                                customUrl = store.customSearchUrl()
+                                customUrl = store.customSearchUrl(),
+                                allowCleartext = allowCleartext
                             )
                             searchStatus = when (outcome) {
                                 is WebSearchOutcome.Ok ->
@@ -453,6 +372,11 @@ fun AiSettingsScreen(onBack: () -> Unit) {
                         store.save(config)
                         if (apiKey.isNotBlank()) store.saveApiKey(apiKey.trim())
                         apiKey = ""
+                        // 联网设置也一起落盘：以前只有「保存联网设置」按钮写，点主保存会白改
+                        store.saveSearchProvider(searchProvider)
+                        store.saveCustomSearchUrl(customSearchUrl)
+                        if (searchKey.isNotBlank()) store.saveSearchKey(searchKey.trim())
+                        if (searchKey.isNotBlank()) searchKey = ""
                         status = "已保存"
                     }
                 )

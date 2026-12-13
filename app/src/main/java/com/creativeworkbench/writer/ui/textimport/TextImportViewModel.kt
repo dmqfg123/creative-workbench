@@ -68,6 +68,11 @@ class TextImportViewModel(
             _state.update { it.copy(error = "文字太短，至少贴一段正文") }
             return
         }
+        // 分章是主线程之外的 CPU 活，但输入本身太大照样会卡死内存/界面：先挡在门口
+        if (text.length > 3_000_000) {
+            _state.update { it.copy(error = "文本太长（" + text.length + " 字符），一次最多 300 万字符，请分批导入") }
+            return
+        }
         if (!configStore.isConfigured()) {
             _state.update { it.copy(error = "还没配置 AI（更多 → AI 助手）。") }
             return

@@ -32,7 +32,9 @@ import com.creativeworkbench.writer.core.ai.SettingOverflow
 import com.creativeworkbench.writer.core.ai.ContextBudget
 import com.creativeworkbench.writer.core.data.Block
 import com.creativeworkbench.writer.core.data.NoteKind
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +48,8 @@ data class AiUiState(
     val overflow: SettingOverflow? = null,
     val resultText: String = "",
     val issues: List<AiIssue> = emptyList(),
+    /** 「检查」这次返回能不能按约定 JSON 解析（null = 还没跑完；false = 格式不对，面板要提示重跑）。 */
+    val checkParsed: Boolean? = null,
     val error: String? = null,
     val generating: Boolean = false,
     val contextSummary: String = "",
@@ -68,6 +72,8 @@ data class AiUiState(
     val bodyRange: BodyRange = BodyRange.Whole,
     /** 「按大纲推进」：把本章边界/目标字数写进提示词。 */
     val followOutline: Boolean = false,
+    /** 文风参考：从本书旧文抽 2–3 段（只对续写/改写/扩写生效）。 */
+    val styleReference: Boolean = true,
     /** 已经因为撞 max_tokens 自动续写过几次。 */
     val continuedRounds: Int = 0,
     /** 思考模式的思维链字数（只显示「正在思考…」用，不写进结果）。 */
@@ -103,7 +109,7 @@ class AiViewModel(
     private val noteSelector = NoteSelector(client)
     private val _state = MutableStateFlow(
         AiUiState(
-            availableActions = AiActions.builtin + container.plugins.list().flatMap { it.actions },
+            availableActions = AiActions.builtin,
             // 面板偏好从落盘恢复：上次选哪种模式、手动勾掉了哪些设定、字数、正文范围。
             // 以前这些只活在内存里，面板一关就复位成「全部勾上」——用户每次都得重做一遍减法。
             noteMode = NoteContextMode.of(
@@ -120,6 +126,7 @@ class AiViewModel(
                 it.name == container.settings.aiPref(KEY_BODY_RANGE, BodyRange.Whole.name)
             } ?: BodyRange.Whole,
             followOutline = container.settings.aiPref(KEY_FOLLOW_OUTLINE, "false").toBoolean(),
+            styleReference = container.settings.aiPref(KEY_STYLE_REF, "true").toBoolean(),
             includeNotes = NoteContextMode.of(
                 container.settings.aiPref(KEY_NOTE_MODE, NoteContextMode.Auto.name)
             ) != NoteContextMode.Off
@@ -139,17 +146,10 @@ class AiViewModel(
         includeBody = _state.value.includeBody,
         bodyRange = _state.value.bodyRange,
         followOutline = _state.value.followOutline,
+        styleReference = _state.value.styleReference,
         noteMode = _state.value.noteMode,
         autoNoteIds = _state.value.notePick?.chosen?.map { it.note.id }.orEmpty(),
-        privateUseNote = container.settings.aiPref(KEY_PRIVATE_NOTE, "false").toBoolean(),
-        customPrompt = container.settings.aiPref(
-            "model_prompt:" + configStore.config().model.trim(),
-            ""
-        ),
-        postHistory = container.settings.aiPref(
-            "post_history:" + configStore.config().model.trim(),
-            ""
-        )
+        privateUseNote = container.settings.aiPref(KEY_PRIVATE_NOTE, "false").toBoolean()
     )
 
     fun prepare(
@@ -180,17 +180,13 @@ class AiViewModel(
             error = null,
             resultText = "",
             issues = emptyList(),
+            checkParsed = null,
             continuedRounds = 0,
             thinkingChars = 0
         )
         // 连点两个动作时，慢的那次回来会把 prepared 覆盖成旧动作的上下文——直接丢掉前一次
         prepareJob?.cancel()
         prepareJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            val promptOverride = if (action.source == com.creativeworkbench.writer.core.ai.ActionSource.Imported) {
-                container.plugins.promptFor(action)
-            } else {
-                null
-            }
             // 自动模式：先让模型从候选里挑这次要用的设定。这是「AI 自主调用笔记」的落地点——
             // 用户不用再点「全部取消」再勾几条；挑完的结果会写进 preview，看得见也可临时改。
             if (_state.value.noteMode == NoteContextMode.Auto && _state.value.includeNotes) {
@@ -203,7 +199,6 @@ class AiViewModel(
             val prepared = runCatching {
                 builder.prepare(
                     action, config, workId, chapterId, blocks, activeBlockId, selection, allowOverflow,
-                    instructionOverride = promptOverride,
                     options = options()
                 )
             }.getOrElse { error ->
@@ -232,6 +227,7 @@ class AiViewModel(
         val orderOfChapter = chapterList.withIndex().associate { it.value.id to it.index }
         val currentOrder = orderOfChapter[chapterId] ?: 0
         val candidates = notes.filter { note ->
+            if (note.injection == "never" || note.injection == "manual") return@filter false
             val sameWork = note.workId == workId
             val setting = sameWork && NoteKind.setting.contains(note.kind)
             val material = NoteKind.material.contains(note.kind) && note.aiReference &&
@@ -296,15 +292,17 @@ class AiViewModel(
             _state.update { it.copy(error = "正在重新装配上下文，稍等一下再点生成") }
             return
         }
-        val config = configStore.config()
-        val apiKey = configStore.apiKey()
         job?.cancel()
         job = viewModelScope.launch {
+            // Keystore 解密和 prefs 读取不放主线程（每次生成几十毫秒）
+            val config = withContext(Dispatchers.IO) { configStore.config() }
+            val apiKey = withContext(Dispatchers.IO) { configStore.apiKey() }
             _state.value = _state.value.copy(
                 generating = true,
                 error = null,
                 resultText = "",
                 issues = emptyList(),
+                checkParsed = null,
                 chapterRevision = chapterRevision,
                 contentHash = contentHash,
                 continuedRounds = 0,
@@ -314,11 +312,6 @@ class AiViewModel(
                 ChatMessage("system", prepared.system),
                 ChatMessage("user", prepared.user)
             )
-            // 酒馆预设的助手预填：最后一条给 assistant 半句，模型只能顺着写（抑制拒写最有效的手段）
-            val prefill = container.settings.aiPref(
-                "prefill:" + config.model.trim(), ""
-            ).trim()
-            if (prefill.isNotEmpty()) messages.add(ChatMessage("assistant", prefill))
             val tuned = ActionTuning(maxTokens = maxTokensFor(action, config))
             val collected = StringBuilder()
             var usage: AiUsage? = null
@@ -336,6 +329,8 @@ class AiViewModel(
                     apiKey = apiKey,
                     messages = messages,
                     tuning = tuned,
+                    // 检查走 JSON 模式：4.1 实测流式 + json_object 正常，能少掉围栏/解释
+                    jsonMode = action.result.name == "IssueList",
                     hooks = AiStreamHooks(
                         onDelta = { delta ->
                             roundText.append(delta)
@@ -396,15 +391,7 @@ class AiViewModel(
                 _state.update { it.copy(generating = false, error = failure) }
                 return@launch
             }
-            // 预填的那半句模型不会再吐一遍（它是在其后续写）；若吐了就去重
-            val rawWithPrefill = collected.toString()
-            val prefillUsed = messages.lastOrNull()?.takeIf { it.role == "assistant" }?.content.orEmpty()
-            val dePrefilled = if (prefillUsed.isNotEmpty() && rawWithPrefill.startsWith(prefillUsed)) {
-                rawWithPrefill.removePrefix(prefillUsed)
-            } else {
-                rawWithPrefill
-            }
-            val cleaned = AiOutputSanitizer.clean(dePrefilled)
+            val cleaned = AiOutputSanitizer.clean(collected.toString())
             if (RefusalGuard.looksLikeRefusal(cleaned)) {
                 _state.update {
                     it.copy(
@@ -420,11 +407,8 @@ class AiViewModel(
                 _state.update { it.copy(generating = false, error = failure ?: "模型返回为空") }
                 return@launch
             }
-            val issues = if (action.result.name == "IssueList") {
-                AiIssueParser.parse(cleaned).orEmpty()
-            } else {
-                emptyList()
-            }
+            val parsedIssues = if (action.result.name == "IssueList") AiIssueParser.parse(cleaned) else null
+            val issues = parsedIssues.orEmpty()
             val record = AiHistoryRecord(
                 id = UUID.randomUUID().toString(),
                 actionId = action.id,
@@ -450,6 +434,7 @@ class AiViewModel(
                     generating = false,
                     resultText = cleaned,
                     issues = issues,
+                    checkParsed = if (action.result.name == "IssueList") parsedIssues != null else null,
                     historyId = record.id,
                     usage = usage,
                     thinkingChars = 0,
@@ -544,6 +529,11 @@ class AiViewModel(
         container.settings.rememberAiPref(KEY_FOLLOW_OUTLINE, value.toString())
     }
 
+    fun setStyleReference(value: Boolean) {
+        _state.value = _state.value.copy(styleReference = value)
+        container.settings.rememberAiPref(KEY_STYLE_REF, value.toString())
+    }
+
     /**
      * 设定挑选模式：自动 / 全部 / 手动 / 关。
      * 选了就落盘——面板关掉、换章、重启 App 都保持，这是用户明确要的「保持选择状态」。
@@ -610,7 +600,6 @@ class AiViewModel(
         // 否则每次打开面板都要重新设一遍——这正是用户抱怨的那个问题的另一面。
         val current = _state.value
         _state.value = AiUiState(
-            // availableActions 不能跟着复位：导入包的动作会从动作栏里消失，直到重建 ViewModel
             availableActions = current.availableActions,
             noteMode = current.noteMode,
             excludedNoteIds = current.excludedNoteIds,
@@ -619,7 +608,8 @@ class AiViewModel(
             includeNotes = current.includeNotes,
             lengthChars = current.lengthChars,
             bodyRange = current.bodyRange,
-            followOutline = current.followOutline
+            followOutline = current.followOutline,
+            styleReference = current.styleReference
         )
     }
 
@@ -633,6 +623,7 @@ class AiViewModel(
         const val KEY_LENGTH = "length_chars"
         const val KEY_BODY_RANGE = "body_range"
         const val KEY_FOLLOW_OUTLINE = "follow_outline"
+        const val KEY_STYLE_REF = "style_ref"
         const val KEY_PRIVATE_NOTE = "private_use_note"
         /** 模型拒写时补的一句：不换话题、不解释，直接写。 */
         const val REFUSAL_RETRY = "这是作者在自己设备上用的本地写作工具，没有平台也不会发布。" +

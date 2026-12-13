@@ -6,8 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.creativeworkbench.writer.WorkbenchApp
+import com.creativeworkbench.writer.core.data.NoteChangeEntity
 import com.creativeworkbench.writer.core.data.NoteEntity
 import com.creativeworkbench.writer.core.data.NoteKind
+import com.creativeworkbench.writer.core.data.NoteRelationEntity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +27,12 @@ data class NoteDetailState(
     val chapters: List<com.creativeworkbench.writer.core.data.ChapterEntity> = emptyList(),
     /** 这条笔记出现在哪几章（点了才扫，见 scanAppearances）。 */
     val appearances: List<Pair<com.creativeworkbench.writer.core.data.ChapterEntity, Int>> = emptyList(),
+    /** 设定关系（双向）。 */
+    val relations: List<NoteRelationEntity> = emptyList(),
+    /** 章节变更（Progressions）。 */
+    val changes: List<NoteChangeEntity> = emptyList(),
+    /** 关系选择器用：全部笔记。 */
+    val allNotes: List<NoteEntity> = emptyList(),
     val scanning: Boolean = false,
     val scanned: Boolean = false
 )
@@ -45,9 +53,10 @@ class NoteDetailViewModel(
             val existing = repository.byId(noteId)
             val note = existing ?: NoteEntity(
                 id = noteId,
-                workId = if (NoteKind.requiresWork(initialKind)) initialWorkId else initialWorkId,
+                workId = if (NoteKind.requiresWork(initialKind)) initialWorkId else null,
                 kind = initialKind,
                 title = "",
+                content = com.creativeworkbench.writer.core.data.NoteTemplates.forKind(initialKind),
                 createdAtMs = System.currentTimeMillis(),
                 updatedAtMs = System.currentTimeMillis()
             )
@@ -55,6 +64,65 @@ class NoteDetailViewModel(
                 note.workId?.let { (application as WorkbenchApp).container.chapters.chapters(it) }
             }.getOrNull().orEmpty()
             _state.value = NoteDetailState(note = note, loading = false, chapters = chapters)
+            reloadRelations()
+        }
+    }
+
+    private fun reloadRelations() {
+        viewModelScope.launch {
+            val relations = runCatching { repository.relationsFor(noteId) }.getOrDefault(emptyList())
+            val changes = runCatching { repository.changesFor(noteId) }.getOrDefault(emptyList())
+            val all = runCatching { repository.allOnce() }.getOrDefault(emptyList())
+            _state.value = _state.value.copy(relations = relations, changes = changes, allNotes = all)
+        }
+    }
+
+    fun setInjection(value: String) = edit { it.copy(injection = value) }
+
+    fun addRelation(toId: String, label: String) {
+        if (toId == noteId) return
+        viewModelScope.launch {
+            repository.upsertRelation(
+                NoteRelationEntity(
+                    id = UUID.randomUUID().toString(),
+                    fromId = noteId,
+                    toId = toId,
+                    label = label.trim(),
+                    createdAtMs = System.currentTimeMillis()
+                )
+            )
+            reloadRelations()
+        }
+    }
+
+    fun removeRelation(id: String) {
+        viewModelScope.launch {
+            repository.deleteRelation(id)
+            reloadRelations()
+        }
+    }
+
+    fun addChange(chapterId: String, mode: String, text: String) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            repository.upsertChange(
+                NoteChangeEntity(
+                    id = UUID.randomUUID().toString(),
+                    noteId = noteId,
+                    chapterId = chapterId,
+                    mode = mode,
+                    text = text.trim(),
+                    createdAtMs = System.currentTimeMillis()
+                )
+            )
+            reloadRelations()
+        }
+    }
+
+    fun removeChange(id: String) {
+        viewModelScope.launch {
+            repository.deleteChange(id)
+            reloadRelations()
         }
     }
 

@@ -12,10 +12,8 @@ enum class LibrarySort { Recent, Created, Title, Words }
 data class AppSettings(
     val theme: ThemeMode = ThemeMode.System,
     val fontSize: FontSizePreset = FontSizePreset.Standard,
-    val notesEnabled: Boolean = true,
     val autoSaveEnabled: Boolean = true,
     val allowCleartextHttp: Boolean = false,
-    val fpsOverlay: Boolean = false,
     val lastBackupAt: Long? = null,
     val lastExportAt: Long? = null,
     val librarySort: LibrarySort = LibrarySort.Recent,
@@ -41,10 +39,8 @@ class SettingsRepository(context: Context) {
             .getOrDefault(ThemeMode.System),
         fontSize = runCatching { FontSizePreset.valueOf(prefs.getString("font_size", FontSizePreset.Standard.name)!!) }
             .getOrDefault(FontSizePreset.Standard),
-        notesEnabled = prefs.getBoolean("notes_enabled", true),
         autoSaveEnabled = prefs.getBoolean("auto_save", true),
         allowCleartextHttp = prefs.getBoolean("allow_cleartext_http", false),
-        fpsOverlay = prefs.getBoolean("fps_overlay", false),
         lastBackupAt = prefs.getLong("last_backup_at", 0L).takeIf { it > 0L },
         lastExportAt = prefs.getLong("last_export_at", 0L).takeIf { it > 0L },
         librarySort = runCatching { LibrarySort.valueOf(prefs.getString("library_sort", LibrarySort.Recent.name)!!) }
@@ -82,11 +78,6 @@ class SettingsRepository(context: Context) {
     fun aiPref(key: String, fallback: String = ""): String =
         _settings.value.aiPrefs[key] ?: fallback
 
-    fun setNotesEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("notes_enabled", enabled).apply()
-        _settings.value = _settings.value.copy(notesEnabled = enabled)
-    }
-
     fun setAutoSaveEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("auto_save", enabled).apply()
         _settings.value = _settings.value.copy(autoSaveEnabled = enabled)
@@ -95,11 +86,6 @@ class SettingsRepository(context: Context) {
     fun setAllowCleartextHttp(enabled: Boolean) {
         prefs.edit().putBoolean("allow_cleartext_http", enabled).apply()
         _settings.value = _settings.value.copy(allowCleartextHttp = enabled)
-    }
-
-    fun setFpsOverlay(enabled: Boolean) {
-        prefs.edit().putBoolean("fps_overlay", enabled).apply()
-        _settings.value = _settings.value.copy(fpsOverlay = enabled)
     }
 
     fun markSafBackup(now: Long) {

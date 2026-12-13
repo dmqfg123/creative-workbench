@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -52,6 +53,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.creativeworkbench.writer.ui.common.multiFingerScrollWhileSelecting
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.creativeworkbench.writer.core.ai.ToolProposal
@@ -80,6 +82,8 @@ fun AiChatScreen(
     var draft by remember { mutableStateOf("") }
     var importOpen by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    // 编辑重发：改的是「问过的话」，改完把后面作废重问
+    var editingTurn by remember { mutableStateOf<ChatTurn?>(null) }
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
 
@@ -103,6 +107,37 @@ fun AiChatScreen(
             },
             dismissButton = {
                 androidx.compose.material3.TextButton(onClick = { confirmClear = false }) { Text("取消") }
+            },
+            shape = MaterialTheme.shapes.large
+        )
+    }
+
+    // 编辑重发：预填原问题，改完把这条之后的轮次作废
+    editingTurn?.let { turn ->
+        var draft by remember(turn.id) { mutableStateOf(turn.text) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { editingTurn = null },
+            title = { Text("修改这个问题") },
+            text = {
+                androidx.compose.material3.OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 220.dp),
+                    shape = MaterialTheme.shapes.small
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        val text = draft
+                        editingTurn = null
+                        viewModel.editAndResend(turn.id, text)
+                    },
+                    enabled = draft.isNotBlank()
+                ) { Text("重发") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { editingTurn = null }) { Text("取消") }
             },
             shape = MaterialTheme.shapes.large
         )
@@ -143,7 +178,7 @@ fun AiChatScreen(
 
         LazyColumn(
             state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            modifier = Modifier.weight(1f).fillMaxWidth().multiFingerScrollWhileSelecting(listState),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -163,6 +198,7 @@ fun AiChatScreen(
             items(state.turns, key = { it.id }) { turn ->
                 ChatBubble(
                     turn = turn,
+                    onEdit = { editingTurn = turn },
                     onCopy = {
                         clipboard.setText(
                             AnnotatedString(com.creativeworkbench.writer.core.ai.PlainText.of(turn.text))
@@ -189,6 +225,12 @@ fun AiChatScreen(
         }
 
         if (state.error != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = { viewModel.retryLast() }) { Text("重试（保留已完成步骤）") }
+            }
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -414,7 +456,8 @@ private fun ProposalCard(
 private fun ChatBubble(
     turn: ChatTurn,
     onCopy: () -> Unit,
-    onSave: () -> Unit
+    onSave: () -> Unit,
+    onEdit: () -> Unit
 ) {
     val isUser = turn.role == "user"
     Row(
@@ -443,11 +486,14 @@ private fun ChatBubble(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    // 显示层去装饰（###、**、表格竖线），不改模型收到的内容
-                    Text(
-                        com.creativeworkbench.writer.core.ai.PlainText.of(turn.text),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    // 长按能选中任意一段再复制：以前整条消息只能点「复制」拿全文。
+                    // 显示层去装饰（###、**、表格竖线），不改模型收到的内容。
+                    SelectionContainer {
+                        Text(
+                            com.creativeworkbench.writer.core.ai.PlainText.of(turn.text),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
                 }
                 if (turn.hits.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
@@ -490,6 +536,13 @@ private fun ChatBubble(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = onSave) { Text("存为笔记") }
                         TextButton(onClick = onCopy) { Text("复制") }
+                    }
+                }
+                // 自己问过的话可以改完重发：说错一句不用把整段对话清掉重来
+                if (isUser) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = onEdit) { Text("编辑重发", style = MaterialTheme.typography.labelSmall) }
                     }
                 }
             }

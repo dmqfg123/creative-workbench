@@ -51,15 +51,13 @@ class BackupBundleTest {
                 )
             ),
             notes = emptyList(),
-            settings = mapOf("notes_enabled" to "true"),
-            modules = mapOf("notes" to true),
-            plugins = emptyList()
+            settings = mapOf("theme" to "Dark")
         )
         val text = json.encodeToString(bundle)
         val decoded = json.decodeFromString<BackupBundle>(text)
         assertEquals(1, decoded.schemaVersion)
         assertEquals("雨夜长歌", decoded.works.first().title)
         assertEquals("雨落在旧钟楼上。", decoded.chapters.first().blocks.first().text)
-        assertTrue(decoded.modules.getValue("notes"))
+        assertEquals("Dark", decoded.settings["theme"])
     }
 }

@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -41,9 +43,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.creativeworkbench.writer.ui.common.multiFingerScrollWhileSelecting
 import com.creativeworkbench.writer.core.ai.AiActions
+import com.creativeworkbench.writer.core.ai.AiIssue
 import com.creativeworkbench.writer.core.ai.AutoNotePick
 import com.creativeworkbench.writer.core.ai.BodyRange
+import com.creativeworkbench.writer.core.ai.IssueStatus
 import com.creativeworkbench.writer.core.ai.NoteCandidate
 import com.creativeworkbench.writer.core.ai.NoteContextMode
 import com.creativeworkbench.writer.core.ai.SelectionInfo
@@ -78,7 +83,14 @@ fun AiPanel(
     onCancel: () -> Unit,
     onDismiss: () -> Unit,
     onWrite: (String) -> Unit,
-    onJumpToBlock: (String) -> Unit,
+    /** 点一条检查问题：关面板并把那句原文高亮出来（不是段首）。 */
+    onLocateIssue: (AiIssue) -> Unit,
+    /** 打开「检查结果」完整列表（替换 / 忽略 / 已处理）。 */
+    onOpenCheckList: () -> Unit = {},
+    /** 本章上一份检查结果（面板里随时能回去看，不用重跑）。 */
+    lastCheckTotal: Int = 0,
+    lastCheckPending: Int = 0,
+    hasLastCheck: Boolean = false,
     /** 续写字数（300/600/1000）。 */
     onLength: (Int) -> Unit = {},
     /** 结果区直接编辑（改完再写入）。 */
@@ -100,7 +112,9 @@ fun AiPanel(
     onOpenOutline: () -> Unit = {},
     /** 把摘要存成本章的大纲节点（反向大纲）。 */
     onSaveAsOutlineNode: () -> Unit = {},
-    onToggleFollowOutline: (Boolean) -> Unit = {}
+    onToggleFollowOutline: (Boolean) -> Unit = {},
+    /** 文风参考开关（续写/改写/扩写时抽本书旧文当样本）。 */
+    onToggleStyle: (Boolean) -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val contentScroll = rememberScrollState()
@@ -126,6 +140,7 @@ fun AiPanel(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
+                .multiFingerScrollWhileSelecting(contentScroll)
                 .verticalScroll(contentScroll)
                 .padding(horizontal = 24.dp, vertical = 4.dp)
         ) {
@@ -143,7 +158,9 @@ fun AiPanel(
                     val needsSelection = item.id == AiActions.REWRITE || item.id == AiActions.EXPAND
                     val usable = !needsSelection || selection != null || hasActiveBlock
                     Tag(
-                        item.name,
+                        // 检查有上次结果时把待处理数挂在 chip 上：不用点进去就知道还有几条没改
+                        if (item.id == AiActions.CHECK && lastCheckPending > 0) item.name + " " + lastCheckPending
+                        else item.name,
                         active = action?.id == item.id,
                         enabled = usable,
                         onClick = { onAction(item.id) }
@@ -184,6 +201,11 @@ fun AiPanel(
                         if (state.includeOutline && outlineTokens == 0) onOpenOutline()
                         else onToggleOutline(!state.includeOutline)
                     }
+                )
+                Tag(
+                    text = if (state.styleReference) "文风 开" else "文风 关",
+                    active = state.styleReference,
+                    onClick = { onToggleStyle(!state.styleReference) }
                 )
             }
 
@@ -412,53 +434,67 @@ fun AiPanel(
                 }
             }
 
-            AnimatedVisibility(
-                visible = state.resultText.isNotBlank(),
-                enter = fadeIn(tween(Motion.Medium)) +
-                    slideInVertically(tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)) { it / 10 },
-                exit = fadeOut(tween(Motion.Fast))
-            ) {
-                Column {
-                    Spacer(Modifier.height(14.dp))
-                    if ((action?.id == AiActions.REWRITE || action?.id == AiActions.CHECK) && selection != null) {
-                        Text("原文", style = MaterialTheme.typography.labelMedium)
+            if (action?.id == AiActions.CHECK) {
+                // 「检查」的结果**绝不把模型回的 JSON 摊给用户**：
+                // 解析成功就给清单，失败就直说重跑；解析出来的条目点一下直接高亮原文。
+                CheckPanelResult(
+                    state = state,
+                    hasLastCheck = hasLastCheck,
+                    lastCheckTotal = lastCheckTotal,
+                    lastCheckPending = lastCheckPending,
+                    onOpenList = onOpenCheckList,
+                    onLocate = onLocateIssue
+                )
+            } else {
+                AnimatedVisibility(
+                    visible = state.resultText.isNotBlank(),
+                    enter = fadeIn(tween(Motion.Medium)) +
+                        slideInVertically(tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)) { it / 10 },
+                    exit = fadeOut(tween(Motion.Fast))
+                ) {
+                    Column {
+                        Spacer(Modifier.height(14.dp))
+                        if (action?.id == AiActions.REWRITE && selection != null) {
+                            Text("原文", style = MaterialTheme.typography.labelMedium)
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text(
+                                        selection.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        Text(
+                            "生成结果 · 已 " + state.resultText.length + " 字",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Spacer(Modifier.height(6.dp))
                         Surface(
                             shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
-                            Text(
-                                selection.text,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.padding(12.dp)
+                            // 直接在结果区改：想删一句、改个词，不用先写入正文再回头改。
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = state.resultText,
+                                onValueChange = onResultEdit,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                // 不再给结果框设 320dp 上限 + 内部滚动：
+                                // 那会让长结果在框底被切一刀，看起来就像「生成被截断了」。
+                                // 整块内容交给外层弹层滚动，一次能看完整段。
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp)
                             )
                         }
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    Text(
-                        (if (action?.id == AiActions.CHECK) "检查结果" else "生成结果") +
-                            " · 已 " + state.resultText.length + " 字",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                    ) {
-                        // 直接在结果区改：想删一句、改个词，不用先写入正文再回头改。
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = state.resultText,
-                            onValueChange = onResultEdit,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            // 不再给结果框设 320dp 上限 + 内部滚动：
-                            // 那会让长结果在框底被切一刀，看起来就像「生成被截断了」。
-                            // 整块内容交给外层弹层滚动，一次能看完整段。
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp)
-                        )
                     }
                 }
             }
@@ -470,40 +506,13 @@ fun AiPanel(
                         (if (usage.hasCacheInfo) "（缓存命中 " + usage.cacheHitTokens +
                             "，" + (usage.cacheHitRate * 100).toInt() + "%）" else "") +
                         " · 输出 " + usage.completionTokens +
-                        " · 约 ¥" + String.format(java.util.Locale.US, "%.4f", usage.estimatedCostCny()),
+                        // 思考模式的推理 token 也计入输出且占大头，单独显示才知道钱花在哪
+                        (if (usage.reasoningTokens > 0) "（其中思考 " + usage.reasoningTokens + "）" else "") +
+                        " · 约 ¥" + String.format(java.util.Locale.US, "%.4f", usage.estimatedCostCny()) +
+                        "（按 flash 估）",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-
-            if (state.issues.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                Text("问题 " + state.issues.size + " 条（点一条跳到对应段落）", style = MaterialTheme.typography.labelMedium)
-                state.issues.forEach { issue ->
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp)
-                            .clickable { onJumpToBlock(issue.blockId) },
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh
-                    ) {
-                        Column(Modifier.padding(10.dp)) {
-                            Text(
-                                "[" + issue.severity + "] " + issue.message,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            if (issue.excerpt.isNotBlank()) {
-                                Text(
-                                    issue.excerpt,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -776,3 +785,151 @@ private fun ContextNotePicker(
         }
     }
 }
+
+/**
+ * 「检查」在面板里的结果区。
+ *
+ * 三条底线（对应上一版的三个投诉）：
+ * 1. 永远不把模型返回的 JSON 原样展示——那是给程序看的，不是给人看的；
+ * 2. 解析失败要明说、能一键重跑，而不是显示一堆花括号；
+ * 3. 每条问题都能点，点一下就把那句原文高亮出来（不是跳到段首）。
+ */
+@Composable
+private fun CheckPanelResult(
+    state: AiUiState,
+    hasLastCheck: Boolean,
+    lastCheckTotal: Int,
+    lastCheckPending: Int,
+    onOpenList: () -> Unit,
+    onLocate: (AiIssue) -> Unit
+) {
+    Column {
+        Spacer(Modifier.height(14.dp))
+        when {
+            state.generating -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "正在读这一章…" +
+                        if (state.resultText.isNotEmpty()) " 已收 " + state.resultText.length + " 字" else "",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            state.checkParsed == false -> Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.errorContainer
+            ) {
+                Text(
+                    "这次的返回不是约定的检查格式（可能被截断）。点「重新生成」再来一次，正文不会动。",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+            state.checkParsed == true && state.issues.isEmpty() ->
+                Text("没发现问题。", style = MaterialTheme.typography.bodyMedium)
+            state.issues.isNotEmpty() -> {
+                val pending = state.issues.count { it.status == IssueStatus.Open }
+                Text(
+                    "检查到 " + state.issues.size + " 条 · 待处理 " + pending,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Text(
+                    "点一条定位到那句原文（会高亮）。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                state.issues.forEach { issue ->
+                    CheckPanelRow(issue = issue, onClick = { onLocate(issue) })
+                }
+                Spacer(Modifier.height(8.dp))
+                GhostButton(text = "查看列表", onClick = onOpenList)
+                if (state.issues.any { it.suggestion.isNotBlank() }) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "列表里能一键替换建议、忽略不想改的条目；结果按章保存，关了面板也还在。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            hasLastCheck -> Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (lastCheckTotal == 0) "上次检查没发现问题"
+                    else "上次检查 " + lastCheckTotal + " 条 · 待处理 " + lastCheckPending,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                TextButton(onClick = onOpenList) { Text("查看") }
+            }
+            else -> Spacer(Modifier.height(2.dp))
+        }
+    }
+}
+
+/** 面板里的一条问题：一行严重度/类型，一行说明，一行原文，一行建议。 */
+@Composable
+private fun CheckPanelRow(issue: AiIssue, onClick: () -> Unit) {
+    val severityColor = when (issue.severityRank) {
+        2 -> MaterialTheme.colorScheme.error
+        1 -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clickable(onClick = onClick),
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(Modifier.padding(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(issue.severityLabel, style = MaterialTheme.typography.labelSmall, color = severityColor)
+                if (issue.category.isNotBlank()) {
+                    Text(
+                        " · " + issue.category,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (issue.status != IssueStatus.Open) {
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (issue.status == IssueStatus.Fixed) "已处理" else "已忽略",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            // 问题描述和建议都能长按选中复制：以前只能看、不能拿
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Text(issue.message, style = MaterialTheme.typography.bodySmall)
+            }
+            if (issue.excerpt.isNotBlank()) {
+                Text(
+                    "「" + issue.excerpt + "」",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+            if (issue.suggestion.isNotBlank()) {
+                Text(
+                    "建议：" + issue.suggestion,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 2
+                )
+            } else if (issue.advice.isNotBlank()) {
+                Text(
+                    "怎么改：" + issue.advice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 2
+                )
+            }
+        }
+    }
+}
+

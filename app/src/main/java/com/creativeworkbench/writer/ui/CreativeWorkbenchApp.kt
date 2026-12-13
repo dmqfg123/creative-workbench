@@ -1,5 +1,7 @@
 package com.creativeworkbench.writer.ui
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -22,9 +24,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -35,7 +43,6 @@ import com.creativeworkbench.writer.ui.screens.AiHistoryScreen
 import com.creativeworkbench.writer.ui.screens.AiSettingsScreen
 import com.creativeworkbench.writer.ui.screens.DataSettingsScreen
 import com.creativeworkbench.writer.ui.screens.DirectoryScreen
-import com.creativeworkbench.writer.ui.screens.ModulesScreen
 import com.creativeworkbench.writer.ui.screens.EditorScreen
 import com.creativeworkbench.writer.ui.screens.LibraryScreen
 import com.creativeworkbench.writer.ui.screens.MoreScreen
@@ -43,6 +50,7 @@ import com.creativeworkbench.writer.ui.screens.NoteDetailScreen
 import com.creativeworkbench.writer.ui.screens.NotesScreen
 import com.creativeworkbench.writer.ui.screens.OutlineScreen
 import com.creativeworkbench.writer.ui.theme.CreativeWorkbenchTheme
+import kotlinx.coroutines.launch
 import com.creativeworkbench.writer.ui.theme.Motion
 
 @Composable
@@ -53,6 +61,20 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     val backStackEntry by navController.currentBackStackEntryAsState()
     val route = backStackEntry?.destination?.route
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // 根 Tab 上连按返回：先提示，2 秒内再按才退出（避免手滑直接退出 App）
+    var lastBackAt by remember { mutableLongStateOf(0L) }
+    val rootRoutes = remember { setOf("library", "notes", "chat", "more") }
+    BackHandler(enabled = route in rootRoutes) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastBackAt <= 2000L) {
+            (context as? Activity)?.finish()
+        } else {
+            lastBackAt = now
+            scope.launch { snackbarHostState.showSnackbar("再按一次退出") }
+        }
+    }
 
     // 崩溃日志要记录「当时在哪个页面」
     LaunchedEffect(route) {
@@ -67,7 +89,6 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                 route?.startsWith("editor/") == true -> "编辑器"
                 route == "more/ai" -> "AI 设置"
                 route == "more/ai-history" -> "AI 调用历史"
-                route == "more/modules" -> "模块与扩展"
                 route == "more/data" -> "数据与备份"
                 route == "chat" -> "AI 对话"
                 route?.startsWith("outline/") == true -> "大纲"
@@ -76,20 +97,15 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
         )
     }
 
-    LaunchedEffect(settings.notesEnabled) {
-        if (!settings.notesEnabled && route == "notes") {
-            navController.navigate("library") {
-                popUpTo("library") { inclusive = true }
-                launchSingleTop = true
-            }
-        }
-    }
-
+    val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(Unit) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is AppEvent.OpenEditor -> navController.navigate("editor/" + event.workId + "/" + event.chapterId)
-                is AppEvent.Toast -> snackbarHostState.showSnackbar(event.text)
+        // 只在 STARTED 收集：原来无 repeatOnLifecycle，后台/重组间隙的事件会丢
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            viewModel.events.collect { event ->
+                when (event) {
+                    is AppEvent.OpenEditor -> navController.navigate("editor/" + event.workId + "/" + event.chapterId)
+                    is AppEvent.Toast -> snackbarHostState.showSnackbar(event.text)
+                }
             }
         }
     }
@@ -101,8 +117,7 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                 if (route == "library" || route == "notes" || route == "more" || route == "chat") {
                     BottomBar(
                         navController = navController,
-                        route = route,
-                        notesEnabled = settings.notesEnabled
+                        route = route
                     )
                 }
             }
@@ -209,19 +224,11 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                         settings = settings,
                         onOpenAi = { navController.navigate("more/ai") },
                         onOpenAiHistory = { navController.navigate("more/ai-history") },
-                        onOpenModules = { navController.navigate("more/modules") },
                         onOpenData = { navController.navigate("more/data") }
                     )
                 }
                 composable("more/ai") { AiSettingsScreen(onBack = { navController.popBackStack() }) }
                 composable("more/ai-history") { AiHistoryScreen(onBack = { navController.popBackStack() }) }
-                composable("more/modules") {
-                    ModulesScreen(
-                        notesEnabled = settings.notesEnabled,
-                        onToggleNotes = viewModel::setNotesEnabled,
-                        onBack = { navController.popBackStack() }
-                    )
-                }
                 composable("more/data") { DataSettingsScreen(onBack = { navController.popBackStack() }) }
                 composable(
                     "directory/{workId}",
@@ -290,7 +297,6 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                         workId = workId,
                         chapterId = chapterId,
                         notes = viewModel.notes.collectAsStateWithLifecycle().value,
-                        notesEnabled = settings.notesEnabled,
                         // 只退一层：从「笔记详情 → 出现位置 → 编辑器」返回时回到笔记页，
                         // 而不是一路弹回书架（旧实现把 note/…、outline/… 一起弹掉了）。
                         onBack = {
@@ -307,10 +313,9 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                             }
                         },
                         onOpenDirectory = {
-                            // 从编辑器去目录：把编辑器从返回栈里换掉，避免同一章在栈里留两份
-                            navController.navigate("directory/" + workId) {
-                                popUpTo("editor/{workId}/{chapterId}") { inclusive = true }
-                            }
+                            // 不把编辑器从栈里删掉：目录按返回应该回到刚才那一章。
+                            // 同一章两份内容由 EditorViewModel.refreshIfClean() 在 ON_RESUME 按 revision 刷新兜住。
+                            navController.navigate("directory/" + workId)
                         },
                         onOpenOutline = {
                             navController.navigate("outline/" + workId)
@@ -324,7 +329,7 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
 }
 
 @Composable
-private fun BottomBar(navController: NavHostController, route: String?, notesEnabled: Boolean) {
+private fun BottomBar(navController: NavHostController, route: String?) {
     NavigationBar {
         NavigationBarItem(
             selected = route == "library",
@@ -332,14 +337,12 @@ private fun BottomBar(navController: NavHostController, route: String?, notesEna
             icon = { Icon(Icons.Default.Home, contentDescription = null) },
             label = { Text("书架") }
         )
-        if (notesEnabled) {
-            NavigationBarItem(
-                selected = route == "notes",
-                onClick = { navController.navigateSingleTop("notes") },
-                icon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                label = { Text("笔记") }
-            )
-        }
+        NavigationBarItem(
+            selected = route == "notes",
+            onClick = { navController.navigateSingleTop("notes") },
+            icon = { Icon(Icons.Default.Edit, contentDescription = null) },
+            label = { Text("笔记") }
+        )
         NavigationBarItem(
             selected = route == "chat",
             onClick = { navController.navigateSingleTop("chat") },
@@ -361,8 +364,12 @@ private fun BottomBar(navController: NavHostController, route: String?, notesEna
 }
 
 private fun NavHostController.navigateSingleTop(route: String) {
+    // 已经在当前 Tab：再点一次不要重建页面（旧实现会先 pop 再 push，页面闪一下、状态全丢）
+    if (currentDestination?.route == route) return
     navigate(route) {
-        popUpTo("library")
+        // 官方多返回栈写法：切 Tab 保留各自滚动位置/筛选状态
+        popUpTo(graph.findStartDestination().id) { saveState = true }
         launchSingleTop = true
+        restoreState = true
     }
 }

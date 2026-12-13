@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -26,6 +27,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -44,6 +46,7 @@ import androidx.compose.ui.res.painterResource
 import com.creativeworkbench.writer.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.creativeworkbench.writer.ui.common.multiFingerScrollWhileSelecting
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.first
@@ -88,6 +91,8 @@ fun NoteDetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var works by remember { mutableStateOf<List<WorkEntity>>(emptyList()) }
     var showCopyTo by remember { mutableStateOf(false) }
+    var showRelation by remember { mutableStateOf(false) }
+    var showChange by remember { mutableStateOf(false) }
     val note = state.note
 
     LaunchedEffect(Unit) {
@@ -147,6 +152,98 @@ fun NoteDetailScreen(
                 ) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
+            shape = MaterialTheme.shapes.large
+        )
+    }
+
+    if (showRelation) {
+        var label by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showRelation = false },
+            title = { Text("关联到哪条") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = label,
+                        onValueChange = { label = it },
+                        label = { Text("关系（可空，如：盟友/敌对/持有）") },
+                        singleLine = true,
+                        shape = MaterialTheme.shapes.small
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Column(
+                        Modifier
+                            .heightIn(max = 300.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        state.allNotes
+                            // 只关联同作品（或全局素材）：跨作品的关系进上下文时找不到对应人物
+                            .filter { it.id != actualId && (state.note?.workId == null || it.workId == null || it.workId == state.note?.workId) }
+                            .forEach { other ->
+                                TextButton(
+                                    onClick = {
+                                        viewModel.addRelation(other.id, label)
+                                        showRelation = false
+                                    }
+                                ) {
+                                    Text(NoteKind.label(other.kind) + " · " + other.title)
+                                }
+                            }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showRelation = false }) { Text("关闭") } },
+            shape = MaterialTheme.shapes.large
+        )
+    }
+
+    if (showChange) {
+        var chapterId by remember { mutableStateOf(state.chapters.firstOrNull()?.id.orEmpty()) }
+        var replace by remember { mutableStateOf(false) }
+        var changeText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showChange = false },
+            title = { Text("加一条章节变更") },
+            text = {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.chapters.forEachIndexed { index, chapter ->
+                            Tag(
+                                (index + 1).toString() + " 章",
+                                active = chapterId == chapter.id,
+                                onClick = { chapterId = chapter.id }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Tag("追加", active = !replace, onClick = { replace = false })
+                        Tag("替换", active = replace, onClick = { replace = true })
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = changeText,
+                        onValueChange = { changeText = it },
+                        label = { Text(if (replace) "替换成什么" else "追加什么（如：左脸多了道疤）") },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = MaterialTheme.shapes.small
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.addChange(chapterId, if (replace) "replace" else "add", changeText)
+                        showChange = false
+                    },
+                    enabled = chapterId.isNotBlank() && changeText.isNotBlank()
+                ) { Text("添加") }
+            },
+            dismissButton = { TextButton(onClick = { showChange = false }) { Text("取消") } },
             shape = MaterialTheme.shapes.large
         )
     }
@@ -211,10 +308,12 @@ fun NoteDetailScreen(
             return@Column
         }
 
+        val noteScroll = rememberScrollState()
         Column(
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .multiFingerScrollWhileSelecting(noteScroll)
+                .verticalScroll(noteScroll)
                 .padding(horizontal = 24.dp)
         ) {
             ChipRow {
@@ -236,6 +335,89 @@ fun NoteDetailScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (NoteKind.setting.contains(note.kind)) {
+                Spacer(Modifier.height(6.dp))
+                ChipRow {
+                    Tag(
+                        "常驻",
+                        active = note.injection == "always",
+                        onClick = { viewModel.setInjection("always") }
+                    )
+                    Tag(
+                        "命中才给",
+                        active = note.injection == "auto",
+                        onClick = { viewModel.setInjection("auto") }
+                    )
+                    Tag(
+                        "仅手动",
+                        active = note.injection == "manual",
+                        onClick = { viewModel.setInjection("manual") }
+                    )
+                    Tag(
+                        "不给 AI",
+                        active = note.injection == "never",
+                        onClick = { viewModel.setInjection("never") }
+                    )
+                }
+                Text(
+                    when (note.injection) {
+                        "always" -> "常驻：每次请求都带上，不参与预算淘汰"
+                        "manual" -> "仅手动：命中也不自动带，只在「全部 / 手动」模式里勾选才带"
+                        "never" -> "不给 AI：只给自己看"
+                        else -> "命中才给：正文出现名字/别名时才带"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                // 提及排除词：同名不同义时用（如"黎明"）
+                Spacer(Modifier.height(8.dp))
+                BasicTextField(
+                    value = note.exclusionWords,
+                    onValueChange = { viewModel.edit { n -> n.copy(exclusionWords = it.replace("\n", "")) } },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface),
+                    modifier = Modifier.fillMaxWidth(),
+                    decorationBox = { inner ->
+                        if (note.exclusionWords.isEmpty()) {
+                            Text(
+                                "提及排除词（逗号分隔，出现这些词不算命中）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        inner()
+                    }
+                )
+                // 字段级 AI 开关：按「标签：内容」解析出的字段逐个开关
+                val fields = remember(note.content) {
+                    com.creativeworkbench.writer.core.data.NoteFields.labels(note.content)
+                }
+                if (fields.isNotEmpty()) {
+                    val hidden = com.creativeworkbench.writer.core.data.NoteFields.parseHidden(note.fieldHidden)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "字段级 AI 开关（点一下切换是否给 AI）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    ChipRow {
+                        fields.forEach { label ->
+                            Tag(
+                                label,
+                                active = label !in hidden,
+                                onClick = {
+                                    val next = if (label in hidden) hidden - label else hidden + label
+                                    viewModel.edit { n ->
+                                        n.copy(
+                                            fieldHidden = com.creativeworkbench.writer.core.data.NoteFields.encodeHidden(next)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
             BasicTextField(
                 value = note.title,
@@ -351,6 +533,69 @@ fun NoteDetailScreen(
                             active = note.fromChapterId == chapter.id,
                             onClick = { viewModel.setFromChapter(chapter.id) }
                         )
+                    }
+                }
+            }
+
+            // 关系：列表维护（PRD 明确不做关系图）
+            if (NoteKind.setting.contains(note.kind)) {
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("关系", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showRelation = true }) { Text("+ 关联") }
+                }
+                if (state.relations.isEmpty()) {
+                    Text(
+                        "还没有关联条目",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    state.relations.forEach { relation ->
+                        val otherId = if (relation.fromId == actualId) relation.toId else relation.fromId
+                        val other = state.allNotes.firstOrNull { it.id == otherId }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                (relation.label.ifBlank { "关联" }) + "：" + (other?.title ?: "（已删除）"),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { viewModel.removeRelation(relation.id) }) { Text("删") }
+                        }
+                    }
+                }
+            }
+
+            // 章节变更（Progressions）：只对当前章及之后生效
+            if (NoteKind.setting.contains(note.kind) && state.chapters.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("章节变更", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showChange = true }) { Text("+ 变更") }
+                }
+                if (state.changes.isEmpty()) {
+                    Text(
+                        "没有变更：基础描述全篇生效",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    state.changes.sortedBy { change ->
+                        state.chapters.indexOfFirst { it.id == change.chapterId }
+                    }.forEach { change ->
+                        val index = state.chapters.indexOfFirst { it.id == change.chapterId }
+                        Row(verticalAlignment = Alignment.Top) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    (if (index >= 0) "第 " + (index + 1) + " 章起" else "某章起") +
+                                        (if (change.mode == "replace") " · 替换" else " · 追加"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(change.text, style = MaterialTheme.typography.bodySmall)
+                            }
+                            TextButton(onClick = { viewModel.removeChange(change.id) }) { Text("删") }
+                        }
                     }
                 }
             }

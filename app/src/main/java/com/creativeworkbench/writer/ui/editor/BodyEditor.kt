@@ -68,6 +68,19 @@ class BodyEditorController {
         view.suppress.set(false)
     }
 
+    /** 快捷输入栏用：在光标（或选区）处插入一段文字，走同一个 Editable，不 setText。 */
+    fun insertAtCaret(text: String) {
+        if (text.isEmpty()) return
+        val view = editText ?: return
+        val editable = buffer ?: return
+        val start = view.selectionStart.coerceIn(0, editable.length)
+        val end = view.selectionEnd.coerceIn(start, editable.length)
+        view.suppress.set(true)
+        editable.replace(start, end, text)
+        view.setSelection((start + text.length).coerceIn(0, editable.length))
+        view.suppress.set(false)
+    }
+
     fun moveCaret(offset: Int) {
         val view = editText ?: return
         val target = offset.coerceIn(0, view.text?.length ?: 0)
@@ -84,6 +97,32 @@ class BodyEditorController {
         if (s == e) return
         view.setSelection(s, e)
         scrollCaretIntoView()
+    }
+
+    /**
+     * 临时高亮一段并滚过去：AI 检查「定位」用。
+     *
+     * 为什么不只做选区：选区会拉起系统复制/粘贴浮条，正好盖住要改的那句。
+     * 这里给原文加一个 2.5 秒的底色，光标落在开头，用户直接就能改。
+     */
+    fun flashRange(start: Int, end: Int, color: Int = 0x66FFC107, durationMs: Long = 2500) {
+        val view = editText ?: return
+        val text = view.text as? android.text.Spannable ?: return
+        val length = text.length
+        val s = start.coerceIn(0, length)
+        val e = end.coerceIn(s, length)
+        if (s == e) {
+            view.setSelection(s)
+            scrollCaretIntoView()
+            return
+        }
+        val span = android.text.style.BackgroundColorSpan(color)
+        text.setSpan(span, s, e, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        view.setSelection(s)
+        scrollCaretIntoView()
+        view.postDelayed({
+            runCatching { text.removeSpan(span) }
+        }, durationMs)
     }
 
     /** 只放光标，不动滚动（恢复位置时用：滚动要按上次的比例走，不能被光标抢）。 */
@@ -198,8 +237,12 @@ class BodyEditorController {
         val line = layout.getLineForOffset(safe)
         val target = layout.getLineTop(line).coerceIn(0, scrollMax())
         view.scrollTo(0, target)
-        android.util.Log.i("WB_POS", "restore-char offset=" + safe + " line=" + line +
-            " target=" + target + " scrollY=" + view.scrollY)
+        if (com.creativeworkbench.writer.BuildConfig.DEBUG) {
+            android.util.Log.i(
+                "WB_POS",
+                "restore-char offset=" + safe + " line=" + line + " target=" + target + " scrollY=" + view.scrollY
+            )
+        }
         view.postDelayed({
             // 同样的道理：只在被布局重置成 0 时补一次，不抢用户滚动
             if (view.scrollY == 0 && target > 0 && scrollMax() > 0) view.scrollTo(0, target)
@@ -213,11 +256,13 @@ class BodyEditorController {
      * 所以这里带重试，布局没就绪就隔一帧再来。
      */
     fun restoreScroll(ratio: Float, attempts: Int = 6) {
-        android.util.Log.i(
-            "WB_POS",
-            "restore ratio=" + String.format(java.util.Locale.US, "%.3f", ratio) +
-                " max=" + scrollMax() + " attempts=" + attempts
-        )
+        if (com.creativeworkbench.writer.BuildConfig.DEBUG) {
+            android.util.Log.i(
+                "WB_POS",
+                "restore ratio=" + String.format(java.util.Locale.US, "%.3f", ratio) +
+                    " max=" + scrollMax() + " attempts=" + attempts
+            )
+        }
         val view = editText ?: return
         val safeRatio = ratio.coerceIn(0f, 1f)
         val max = scrollMax()
@@ -228,7 +273,9 @@ class BodyEditorController {
             return
         }
         view.scrollTo(0, (safeRatio * max).toInt())
-        android.util.Log.i("WB_POS", "applied max=" + max + " scrollY=" + view.scrollY)
+        if (com.creativeworkbench.writer.BuildConfig.DEBUG) {
+            android.util.Log.i("WB_POS", "applied max=" + max + " scrollY=" + view.scrollY)
+        }
         // 布局偶尔会二次排版把位置重置：只在「确实被重置」时补一次，
         // 不要持续重试——那会和用户刚做的滑动抢滚动。
         view.postDelayed({
@@ -252,6 +299,12 @@ fun BodyEditor(
     onTextChange: (text: String) -> Unit,
     onSelectionChange: (offset: Int) -> Unit,
     onAiRewriteSelection: (start: Int, end: Int, selected: String) -> Unit,
+    /** 打字机模式：光标行锁在可视区 40%，只居中不淡出（1.4.0）。 */
+    typewriter: Boolean = false,
+    /** AI 写入且未修改的段落范围（全章字符偏移）：左侧画一条色条。 */
+    aiRanges: List<IntRange> = emptyList(),
+    /** 选区变化（start, end）：底栏「已选 N 字」用。 */
+    onSelectionRange: (start: Int, end: Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -259,9 +312,11 @@ fun BodyEditor(
     val onText = remember { arrayOfNulls<(String) -> Unit>(1) }
     val onSel = remember { arrayOfNulls<(Int) -> Unit>(1) }
     val onRewrite = remember { arrayOfNulls<(Int, Int, String) -> Unit>(1) }
+    val onRange = remember { arrayOfNulls<(Int, Int) -> Unit>(1) }
     onText[0] = onTextChange
     onSel[0] = onSelectionChange
     onRewrite[0] = onAiRewriteSelection
+    onRange[0] = onSelectionRange
 
     val buffer = remember { SpannableStringBuilder(text) }
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -370,14 +425,23 @@ fun BodyEditor(
     }
 
     editText.setOnSelectionChangedListener { offset ->
-        controller.notifyPosition()
+        // 选区拖动过程中不写位置（每帧写一次 prefs 只会拖慢手柄），松手后会再落一次
+        if (!editText.hasTextSelection()) controller.notifyPosition()
         onSel[0]?.invoke(offset)
     }
+    editText.onRangeChanged = { start, end -> onRange[0]?.invoke(start, end) }
 
     AndroidView(
         factory = { editText },
         modifier = modifier,
-        update = { view -> view.setTextColor(textColor) }
+        update = { view ->
+            view.setTextColor(textColor)
+            view.typewriter = typewriter
+            if (view.aiRanges != aiRanges) {
+                view.aiRanges = aiRanges
+                view.invalidate()
+            }
+        }
     )
 }
 
@@ -418,6 +482,99 @@ class BodyEditText(context: Context) : EditText(context) {
     val suppress = java.util.concurrent.atomic.AtomicBoolean(false)
     private var selectionListener: ((Int) -> Unit)? = null
     private var lastSelection = -1
+
+    /** 打字机模式：光标行居中（只滚，不改文本、不加 span）。 */
+    var typewriter: Boolean = false
+
+    /** AI 段落范围（全章字符偏移）：onDraw 里画左侧色条，不碰 Editable。 */
+    var aiRanges: List<IntRange> = emptyList()
+
+    /** 选区变化回调（start, end），用于底栏字数。 */
+    var onRangeChanged: ((Int, Int) -> Unit)? = null
+
+    // 选区拖动时系统每个 MOVE 都会回调 onSelectionChanged。之前在这里同步做
+    // "重算段落下标 + 统计选区字数 + 更新 Compose 状态"，等于每帧一次全章扫描 + 重组，
+    // 手柄就明显跟不上手指。搜证：同类问题是"every selection change triggers heavy work"。
+    // 处理：把回调合并成 60ms 一次，抬手时立刻冲刷一次，保证最终状态不丢。
+    /**
+     * EditText 的 super 构造函数里就会回调 onSelectionChanged，那时本类的字段（suppress 等）还没初始化。
+     * 用 ready 挡住：构造期一律不处理，init 之后才生效。
+     */
+    @Volatile
+    private var ready = false
+
+    init {
+        ready = true
+    }
+
+    /** 手指是否按在正文上：拖动选区期间不做任何 Compose 回调，松手才同步一次。 */
+    private var pointerDown = false
+    private val selectionHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pendingSelStart = -1
+    private var pendingSelEnd = -1
+    private val flushSelection = Runnable {
+        if (pointerDown && hasTextSelection()) return@Runnable
+        val start = pendingSelStart
+        val end = pendingSelEnd
+        if (start < 0 || end < 0) return@Runnable
+        if (start == end) centerCaretIfNeeded()
+        if (start != lastSelection) {
+            lastSelection = start
+            selectionListener?.invoke(start)
+        }
+        onRangeChanged?.invoke(start, end)
+    }
+
+    private fun scheduleSelectionFlush() {
+        selectionHandler.removeCallbacks(flushSelection)
+        // 拖动选区时完全不回调（系统笔记同款：选区变化不驱动任何业务状态），
+        // 松手后 flushSelectionNow() 一次同步。光标移动（无选区）才用 40ms 合并。
+        val delay = if (pointerDown && hasTextSelection()) 600L else 40L
+        selectionHandler.postDelayed(flushSelection, delay)
+    }
+
+    private fun flushSelectionNow() {
+        selectionHandler.removeCallbacks(flushSelection)
+        flushSelection.run()
+    }
+
+    private val aiRailPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x99_4C_AF_50.toInt()
+        style = android.graphics.Paint.Style.FILL
+    }
+
+    /** 光标行放到可视区 40%：只在输入/光标移动时调用，用户自己滚动时不抢。 */
+    private fun centerCaretIfNeeded() {
+        if (!typewriter || !isFocused) return
+        val layout = layout ?: return
+        val offset = selectionStart.coerceIn(0, text?.length ?: 0)
+        val line = layout.getLineForOffset(offset)
+        val max = (layout.height - height).coerceAtLeast(0)
+        val target = (layout.getLineTop(line) - height * 0.4f).toInt().coerceIn(0, max)
+        if (kotlin.math.abs(scrollY - target) > 4) scrollTo(0, target)
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        super.onDraw(canvas)
+        if (!ready || aiRanges.isEmpty()) return
+        val layout = layout ?: return
+        val railWidth = 2.5f * resources.displayMetrics.density
+        val length = text?.length ?: 0
+        if (length == 0) return
+        aiRanges.forEach { range ->
+            val start = range.first.coerceIn(0, length)
+            val end = range.last.coerceIn(start, length)
+            if (end <= start) return@forEach
+            val firstLine = layout.getLineForOffset(start)
+            val lastLine = layout.getLineForOffset((end - 1).coerceAtLeast(0))
+            for (line in firstLine..lastLine) {
+                val top = layout.getLineTop(line) + paddingTop - scrollY
+                val bottom = layout.getLineBottom(line) + paddingTop - scrollY
+                if (bottom < 0 || top > height) continue
+                canvas.drawRect(0f, top + 2f, railWidth, bottom - 2f, aiRailPaint)
+            }
+        }
+    }
 
     /**
      * 最近一次「非空选区」。
@@ -470,6 +627,8 @@ class BodyEditText(context: Context) : EditText(context) {
      */
     private var selectionPanPointerId = -1
     private var selectionPanLastY = 0f
+    /** 旧的「选区态单指拖正文」用独立变量，不能和第二指的 selectionPanLastY 混用。 */
+    private var selectionPanDragLastY = 0f
 
     /**
      * 选区激活时「拖正文 = 滚屏」。
@@ -485,16 +644,7 @@ class BodyEditText(context: Context) : EditText(context) {
     private var keepSelectionStart = -1
     private var keepSelectionEnd = -1
 
-    private fun hasTextSelection(): Boolean = selectionStart != selectionEnd
-
-    private val flingRunnable = object : Runnable {
-        override fun run() {
-            if (flingScroller.computeScrollOffset()) {
-                scrollTo(0, flingScroller.currY)
-                postOnAnimation(this)
-            }
-        }
-    }
+    internal fun hasTextSelection(): Boolean = selectionStart != selectionEnd
 
     private fun scrollLimit(): Int {
         val content = layout?.height ?: return 0
@@ -510,17 +660,19 @@ class BodyEditText(context: Context) : EditText(context) {
             0, 0,
             0, limit
         )
-        postOnAnimation(flingRunnable)
+        // 惯性只由 computeScroll() 一支驱动；原来还 post 了一个 Runnable，
+        // 同一 Scroller 每帧被推进两次，滑出去约 2 倍速且提前衰减。
+        postInvalidateOnAnimation()
     }
 
     private fun stopFling() {
         if (!flingScroller.isFinished) flingScroller.forceFinished(true)
-        removeCallbacks(flingRunnable)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                pointerDown = true
                 // 手指按下立即停住惯性（和所有系统可滚控件一致）
                 stopFling()
                 velocityTracker.clear()
@@ -532,15 +684,16 @@ class BodyEditText(context: Context) : EditText(context) {
                 selectionPanStartY = event.y
                 keepSelectionStart = if (hasTextSelection()) selectionStart else -1
                 keepSelectionEnd = selectionEnd
-                val handled = super.onTouchEvent(event)
-                // TextView 在 ACTION_DOWN 就把选区清了；先恢复，等抬手时再决定是不是真的结束。
-                // 不恢复的话，第二根手指刚落下选区就没了——「另一根手指滚屏」永远无从谈起。
-                if (keepSelectionStart >= 0 && !hasTextSelection()) {
-                    setSelection(keepSelectionStart, keepSelectionEnd)
-                }
-                return handled
+                // 不在 DOWN 里恢复选区：系统在 DOWN 清选区是正常行为（点别处取消选择），
+                // 之前每次按下都 setSelection 回去，拖手柄时等于每帧重置选区——这是"不跟手"的主因之一。
+                // 恢复只发生在「第二根手指落下」那一刻（见 ACTION_POINTER_DOWN）。
+                return super.onTouchEvent(event)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                // 第二根手指落下时，若 DOWN 已把选区清了，先恢复再当滚动窗口用
+                if (!hasTextSelection() && keepSelectionStart >= 0) {
+                    setSelection(keepSelectionStart, keepSelectionEnd)
+                }
                 // 已经有选区时，第二根手指 = 滚动窗口（不参与选择）
                 if (hasTextSelection()) {
                     val index = event.actionIndex
@@ -560,6 +713,9 @@ class BodyEditText(context: Context) : EditText(context) {
                             scrollBy(0, dy)
                             selectionPanLastY = y
                         }
+                        // 已由第二指滚屏，不能再走下面那套：它用 pointer0 的 event.y，
+                        // 和这里的 getY(index) 共用 lastY，会让位移翻倍或互相抵消。
+                        return true
                     }
                 }
                 // 选区激活 + 拖动正文 = 滚屏（不挪光标、不取消选区，交给上面那支手指继续按住手柄）
@@ -567,13 +723,13 @@ class BodyEditText(context: Context) : EditText(context) {
                     kotlin.math.abs(event.y - selectionPanStartY) > touchSlop
                 ) {
                     selectionPanConsumed = true
-                    selectionPanLastY = event.y
+                    selectionPanDragLastY = event.y
                 }
                 if (selectionPanConsumed) {
-                    val dy = (selectionPanLastY - event.y).toInt()
+                    val dy = (selectionPanDragLastY - event.y).toInt()
                     if (dy != 0) {
                         scrollBy(0, dy)
-                        selectionPanLastY = event.y
+                        selectionPanDragLastY = event.y
                     }
                     // 不再交给 TextView：它会把这次移动解释成挪光标/取消选区
                     return true
@@ -587,8 +743,16 @@ class BodyEditText(context: Context) : EditText(context) {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                pointerDown = false
+                // 松手立刻落一次最终选区：只靠防抖会让底栏数字慢半拍
+                flushSelectionNow()
                 if (selectionPanConsumed) {
+                    // 提前 return 前要把脏状态清干净，否则下一手势带着旧 pointerId/选区边界进来
                     selectionPanConsumed = false
+                    selectionPanDragLastY = 0f
+                    selectionPanPointerId = -1
+                    keepSelectionStart = -1
+                    keepSelectionEnd = -1
                     velocityTracker.clear()
                     gestureDragged = false
                     return true
@@ -621,6 +785,7 @@ class BodyEditText(context: Context) : EditText(context) {
 
     override fun onDetachedFromWindow() {
         stopFling()
+        velocityTracker.recycle()
         super.onDetachedFromWindow()
     }
 
@@ -647,13 +812,15 @@ class BodyEditText(context: Context) : EditText(context) {
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
         super.onSelectionChanged(selStart, selEnd)
+        if (!ready) return
         // 先记「非空选区」：这是 AI 改写唯一可靠的选区来源（点菜单时选区可能已被收起）
         if (selStart >= 0 && selEnd > selStart) {
             lastSelStart = selStart
             lastSelEnd = selEnd
         }
-        if (selStart == lastSelection) return
-        lastSelection = selStart
-        if (!suppress.get()) selectionListener?.invoke(selStart)
+        if (suppress.get()) return
+        pendingSelStart = selStart
+        pendingSelEnd = selEnd
+        scheduleSelectionFlush()
     }
 }

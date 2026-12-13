@@ -10,18 +10,24 @@ import com.creativeworkbench.writer.core.data.ChapterContent
 import com.creativeworkbench.writer.core.data.ChapterEntity
 import com.creativeworkbench.writer.core.data.ChapterFileStore
 import com.creativeworkbench.writer.core.data.ForeshadowingEntity
+import com.creativeworkbench.writer.core.data.NoteChangeEntity
 import com.creativeworkbench.writer.core.data.NoteEntity
+import com.creativeworkbench.writer.core.data.NoteRelationEntity
 import com.creativeworkbench.writer.core.data.OutlineNodeEntity
 import com.creativeworkbench.writer.core.data.WorkEntity
+import com.creativeworkbench.writer.core.data.VolumeEntity
+import com.creativeworkbench.writer.core.data.WriteGate
 import com.creativeworkbench.writer.core.data.WorkbenchDatabase
 import com.creativeworkbench.writer.core.settings.AppSettings
 import androidx.room.withTransaction
 import com.creativeworkbench.writer.core.ai.AiConfigStore
+import com.creativeworkbench.writer.core.settings.CheckReportStore
 import com.creativeworkbench.writer.core.settings.FontSizePreset
 import com.creativeworkbench.writer.core.settings.SettingsRepository
 import com.creativeworkbench.writer.core.settings.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -58,7 +64,8 @@ class BackupService(
     private val chapterFiles: ChapterFileStore,
     private val historyStore: AiHistoryStore,
     private val settings: SettingsRepository,
-    private val aiConfig: AiConfigStore
+    private val aiConfig: AiConfigStore,
+    private val checkReports: CheckReportStore
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -76,7 +83,8 @@ class BackupService(
                 // 稀释掉一份还能救的旧备份，恢复后那一章就是空的。
                 val blocks = try {
                     // 文件不存在也必须中止：空 blocks 会被写进备份，恢复时把正文覆盖成空章
-                    val content = chapterFiles.read(chapter.id)
+                    // 主文件 + journal 回放：崩溃/保存冲突后最新正文只在 journal 里
+                    val content = chapterFiles.readWithJournal(chapter.id)
                         ?: error("文件不存在")
                     content.blocks
                 } catch (error: Exception) {
@@ -89,6 +97,8 @@ class BackupService(
             }
         }
         val notes = db.noteDao().observeAll().first()
+        val noteRelations = db.noteRelationDao().all()
+        val noteChanges = db.noteChangeDao().all()
         val outline = db.outlineDao().listAll()
         val foreshadowing = db.foreshadowingDao().listAll()
         val history = historyStore.list()
@@ -98,12 +108,14 @@ class BackupService(
             exportedAt = System.currentTimeMillis(),
             works = works.map { it.toBackup() },
             chapters = chapters,
+            volumes = db.volumeDao().listAll().map { VolumeBackup(it.id, it.workId, it.title, it.orderIndex) },
             notes = notes.map { it.toBackup() },
             outline = outline.map { it.toBackup() },
             foreshadowing = foreshadowing.map { it.toBackup() },
+            noteRelations = noteRelations.map { NoteRelationBackup(it.id, it.fromId, it.toId, it.label, it.createdAtMs) },
+            noteChanges = noteChanges.map { NoteChangeBackup(it.id, it.noteId, it.chapterId, it.mode, it.text, it.createdAtMs) },
             aiHistory = history.map { json.encodeToString(AiHistoryBackup.serializer(), it.toBackup()) },
             settings = settings.settings.value.toMap(),
-            modules = mapOf("notes" to settings.settings.value.notesEnabled),
             apiKey = if (includeApiKey) aiConfig.apiKey().takeIf { it.isNotBlank() } else null
         )
     }
@@ -129,111 +141,46 @@ class BackupService(
         }
     }
 
-    /** 整机迁移包：manifest + backup.json + plugins/。 */
-    suspend fun exportBundleZip(uri: Uri, includeApiKey: Boolean = false): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val bundle = buildBundle(includeApiKey = includeApiKey)
-            val backupJson = json.encodeToString(BackupBundle.serializer(), bundle)
-            val plugins = readPluginFiles()
-            val manifest = mapOf(
-                "format" to "workbench-migration",
-                "schemaVersion" to SCHEMA_VERSION.toString(),
-                "appVersion" to com.creativeworkbench.writer.BuildConfig.VERSION_NAME,
-                "exportedAt" to System.currentTimeMillis().toString(),
-                "works" to bundle.works.size.toString(),
-                "chapters" to bundle.chapters.size.toString(),
-                "notes" to bundle.notes.size.toString(),
-                "plugins" to plugins.size.toString()
-            )
-            val out = context.contentResolver.openOutputStream(uri) ?: error("无法写入文件")
-            out.use { BackupZip.write(it, backupJson, plugins, manifest) }
-            backupJson.length + plugins.values.sumOf { it.size }
-        }
-    }
-
-    private fun readPluginFiles(): Map<String, ByteArray> {
-        val rootDir = File(context.filesDir, "workbench/plugins")
-        if (!rootDir.exists()) return emptyMap()
-        val result = mutableMapOf<String, ByteArray>()
-        var total = 0L
-        rootDir.walkTopDown().filter { it.isFile }.forEach { file ->
-            val relative = file.relativeTo(rootDir).path.replace('\\', '/')
-            if (result.size >= 500) return@forEach
-            val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@forEach
-            if (bytes.size > 512 * 1024) return@forEach
-            total += bytes.size
-            if (total > 16L * 1024 * 1024) return@forEach
-            result[relative] = bytes
-        }
-        return result
-    }
-
-    /** 恢复迁移包里的动作包文件；返回写入的文件数。 */
-    suspend fun applyImportedPlugins(plugins: Map<String, ByteArray>): Int = withContext(Dispatchers.IO) {
-        if (plugins.isEmpty()) return@withContext 0
-        val rootDir = File(context.filesDir, "workbench/plugins")
-        var written = 0
-        plugins.forEach { (name, bytes) ->
-            if (name.isBlank() || name.contains("..") || name.startsWith("/")) return@forEach
-            val target = File(rootDir, name)
-            target.parentFile?.mkdirs()
-            runCatching { target.writeBytes(bytes) }.onSuccess { written++ }
-        }
-        written
-    }
-
     data class ImportedBackup(
         val bundle: BackupBundle?,
-        val error: String?,
-        val plugins: Map<String, ByteArray> = emptyMap()
+        val error: String?
     )
 
-    /** 兼容三种文件：整机迁移包 .zip、gzip 备份、纯 JSON。 */
-    suspend fun readBackupFile(uri: Uri): ImportedBackup = withContext(Dispatchers.IO) {
-        runCatching {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@runCatching ImportedBackup(null, "无法读取文件")
-            if (BackupZip.isZip(bytes)) {
-                val content = BackupZip.read(bytes.inputStream())
-                if (content.error != null) {
-                    ImportedBackup(null, content.error, content.plugins)
-                } else {
-                    val parsed = runCatching {
-                        json.decodeFromString(BackupBundle.serializer(), content.backupJson!!)
-                    }.getOrElse { error ->
-                        return@runCatching ImportedBackup(null, "备份解析失败：" + (error.message ?: ""))
-                    }
-                    if (parsed.schemaVersion > SCHEMA_VERSION) {
-                        ImportedBackup(null, "备份版本比当前 App 新（" + parsed.schemaVersion + "），请先升级 App")
-                    } else {
-                        ImportedBackup(parsed, null, content.plugins)
-                    }
-                }
-            } else {
-                val text = if (bytes.size > 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
-                    GZIPInputStream(bytes.inputStream()).use { it.readBytes() }.toString(Charsets.UTF_8)
-                } else {
-                    bytes.toString(Charsets.UTF_8)
-                }
-                val bundle = json.decodeFromString(BackupBundle.serializer(), text)
-                if (bundle.schemaVersion > SCHEMA_VERSION) {
-                    ImportedBackup(null, "备份版本比当前 App 新（" + bundle.schemaVersion + "），请先升级 App")
-                } else {
-                    ImportedBackup(bundle, null)
-                }
+    /**
+     * 备份文件读取上限。正常备份几十 MB 顶天；没有上限时 readBytes() 会把整个文件读进内存，
+     * 选错一个几百 MB 的文件或遇到 gzip 炸弹就是 OOM 崩溃。解压后单独再限一次。
+     */
+    private fun readCapped(input: java.io.InputStream, limit: Long, what: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) {
+                throw IllegalStateException(what + "超过 " + (limit / 1024 / 1024) + " MB，已中止（防止内存被撑爆）")
             }
-        }.getOrElse { error ->
-            ImportedBackup(null, "文件解析失败：" + (error.message ?: "格式不对"))
+            out.write(buffer, 0, read)
         }
+        return out.toByteArray()
+    }
+
+    /** 兼容两种文件：gzip 备份、纯 JSON。 */
+    suspend fun readBackupFile(uri: Uri): ImportedBackup = withContext(Dispatchers.IO) {
+        val (bundle, error) = readBundle(uri)
+        ImportedBackup(bundle, error)
     }
 
     suspend fun readBundle(uri: Uri): Pair<BackupBundle?, String?> = withContext(Dispatchers.IO) {
         runCatching {
             val input: InputStream = context.contentResolver.openInputStream(uri)
                 ?: return@runCatching null to "无法读取文件"
-            val bytes = input.use { it.readBytes() }
+            val bytes = input.use { readCapped(it, 128L * 1024 * 1024, "备份文件") }
             val text = if (bytes.size > 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
-                GZIPInputStream(bytes.inputStream()).use { it.readBytes() }.toString(Charsets.UTF_8)
+                GZIPInputStream(bytes.inputStream()).use {
+                    readCapped(it, 512L * 1024 * 1024, "解压后的备份").toString(Charsets.UTF_8)
+                }
             } else {
                 bytes.toString(Charsets.UTF_8)
             }
@@ -248,14 +195,27 @@ class BackupService(
 
     suspend fun readLocalBackup(file: File): Pair<BackupBundle?, String?> = withContext(Dispatchers.IO) {
         runCatching {
-            val text = GZIPInputStream(file.inputStream()).use { it.readBytes() }.toString(Charsets.UTF_8)
+            val text = GZIPInputStream(file.inputStream()).use {
+                readCapped(it, 512L * 1024 * 1024, "本地备份解压后").toString(Charsets.UTF_8)
+            }
             val bundle = json.decodeFromString(BackupBundle.serializer(), text)
             bundle to null
         }.getOrElse { error -> null to ("本地备份损坏：" + (error.message ?: "")) }
     }
 
     suspend fun importReplace(bundle: BackupBundle): ImportResult = withContext(Dispatchers.IO) {
-        runCatching {
+        // 导入会整包换掉章节文件与数据库：必须和自动保存/journal 共用一把锁，
+        // 否则编辑器在导入期间把旧正文写回去，或导入后 revision 恰好相同、旧正文覆盖整章（1.0.12 审计 P1）。
+        WriteGate.mutex.withLock {
+            val result = importReplaceLocked(bundle)
+            // 代际号 +1：编辑器手里的正文属于上一套数据，保存时会被拒绝（SaveResult.Stale）。
+            if (result is ImportResult.Ok) WriteGate.bumpEpoch()
+            result
+        }
+    }
+
+    private suspend fun importReplaceLocked(bundle: BackupBundle): ImportResult {
+        return runCatching {
             // 先备份当前数据，失败就中止
             writeLocalBackup()
 
@@ -264,7 +224,7 @@ class BackupService(
                 runCatching { UUID.fromString(it.id) }.isFailure
             }
             if (badIds.isNotEmpty()) {
-                return@withContext ImportResult.Error("备份里有非法章节 id：" + badIds.take(3).joinToString("、") { it.id })
+                return ImportResult.Error("备份里有非法章节 id：" + badIds.take(3).joinToString("、") { it.id })
             }
 
             // 1) 章节正文先写 .import 暂存：这一步失败，数据库还没动，原数据完整
@@ -283,7 +243,7 @@ class BackupService(
             val unreadable = bundle.chapters.filterNot { chapterFiles.hasReadableImport(it.id) }
             if (unreadable.isNotEmpty()) {
                 chapterFiles.discardImports(bundle.chapters.map { it.id })
-                return@withContext ImportResult.Error(
+                return ImportResult.Error(
                     "备份里有 " + unreadable.size + " 章正文不完整（" + unreadable.take(3).joinToString("、") { it.title } +
                         "），已中止导入，原数据没有被改动"
                 )
@@ -291,28 +251,29 @@ class BackupService(
 
             // 3) 先把暂存文件换名成正式文件，再提交数据库。
             //    反过来的话，换名失败会留下「DB 有这一章、正文还在 .import」——下次打开会被当成空章。
-            runCatching { bundle.chapters.forEach { chapterFiles.commitImport(it.id) } }
-                .getOrElse { error ->
-                    return@withContext ImportResult.Error(
-                        "章节文件换名失败：" + (error.message ?: "磁盘错误") + "；数据库未改动"
-                    )
-                }
-
-            // 3.5) 关键：**清掉每一章的旧 journal**。
-            // journal 是「正文还没落盘时的回放记录」，回放时不看 revision。
-            // 恢复/导入把正文换成包里那份之后，旧的 journal 仍然会叠加上去——
-            // 因为 block id 是同一批，旧记录会把恢复的正文一段段改回去，
-            // 表现就是「点恢复成功、打开还是老内容」。这里必须一起清。
-            bundle.chapters.forEach { chapterFiles.clearJournal(it.id) }
+            val commitFailure = ImportCommitGuard<String>(
+                commit = { chapterFiles.commitImport(it) },
+                rollback = { chapterFiles.rollbackImport(it) },
+                discard = { chapterFiles.discardImports(it) }
+            ).commitAll(bundle.chapters.map { it.id })
+            if (commitFailure != null) {
+                return ImportResult.Error(
+                    "章节文件换名失败：" + (commitFailure.message ?: "磁盘错误") +
+                        "；已回滚，数据库未改动"
+                )
+            }
 
             // 4) 数据库整包替换在一个事务里：任一条失败自动回滚。
             //    事务失败时，文件已经换成新的了 —— 用 commitImport 留下的 .bak 整章回滚。
             val transactionFailure = runCatching {
                 db.withTransaction {
                 db.noteDao().deleteAll()
+                db.noteRelationDao().deleteAll()
+                db.noteChangeDao().deleteAll()
                 db.outlineDao().deleteAll()
                 db.foreshadowingDao().deleteAll()
                 db.chapterDao().deleteAll()
+                db.volumeDao().deleteAll()
                 db.workDao().deleteAll()
                 bundle.works.forEach { work ->
                     db.workDao().insert(
@@ -324,6 +285,18 @@ class BackupService(
                             createdAt = work.createdAt,
                             updatedAt = work.updatedAt,
                             lastOpenedAt = work.lastOpenedAt
+                        )
+                    )
+                }
+                // 卷要先于章节插入：章节带 volumeId，先插章节会让卷标题暂时找不到
+                val volumeWorkIds = bundle.works.map { it.id }.toSet()
+                bundle.volumes.filter { it.workId in volumeWorkIds }.forEach { volume ->
+                    db.volumeDao().insert(
+                        VolumeEntity(
+                            id = volume.id,
+                            workId = volume.workId,
+                            title = volume.title,
+                            orderIndex = volume.orderIndex
                         )
                     )
                 }
@@ -339,7 +312,8 @@ class BackupService(
                             note = chapter.note,
                             summary = chapter.summary,
                             revision = chapter.revision,
-                            updatedAt = chapter.updatedAt
+                            updatedAt = chapter.updatedAt,
+                            volumeId = chapter.volumeId
                         )
                     )
                 }
@@ -358,10 +332,42 @@ class BackupService(
                             createdAtMs = note.createdAtMs,
                             updatedAtMs = note.updatedAtMs,
                             sourceNoteId = note.sourceNoteId,
-                            fromChapterId = note.fromChapterId
+                            fromChapterId = note.fromChapterId,
+                            injection = note.injection,
+                            exclusionWords = note.exclusionWords,
+                            fieldHidden = note.fieldHidden
                         )
                     )
                 }
+                // 关系/章节变更：只恢复「两端笔记都在」的关系，避免孤儿
+                val noteIds = bundle.notes.map { it.id }.toSet()
+                bundle.noteRelations
+                    .filter { it.fromId in noteIds && it.toId in noteIds }
+                    .forEach { relation ->
+                        db.noteRelationDao().insert(
+                            NoteRelationEntity(
+                                id = relation.id,
+                                fromId = relation.fromId,
+                                toId = relation.toId,
+                                label = relation.label,
+                                createdAtMs = relation.createdAtMs
+                            )
+                        )
+                    }
+                bundle.noteChanges
+                    .filter { it.noteId in noteIds }
+                    .forEach { change ->
+                        db.noteChangeDao().insert(
+                            NoteChangeEntity(
+                                id = change.id,
+                                noteId = change.noteId,
+                                chapterId = change.chapterId,
+                                mode = change.mode,
+                                text = change.text,
+                                createdAtMs = change.createdAtMs
+                            )
+                        )
+                    }
                 // 大纲：只恢复「作品还在」的节点，避免旧包里出现挂空作品的孤儿
                 val workIds = bundle.works.map { it.id }.toSet()
                 bundle.outline.filter { it.workId in workIds }.forEach { node ->
@@ -392,7 +398,10 @@ class BackupService(
                             dueChapterId = item.dueChapterId,
                             paidChapterId = item.paidChapterId,
                             status = item.status,
-                            priority = item.priority
+                            priority = item.priority,
+                            evidenceText = item.evidenceText,
+                            evidenceChapterId = item.evidenceChapterId,
+                            evidenceRevision = item.evidenceRevision
                         )
                     )
                 }
@@ -400,11 +409,16 @@ class BackupService(
             }.exceptionOrNull()
             if (transactionFailure != null) {
                 chapterFiles.rollbackImport(bundle.chapters.map { it.id })
-                return@withContext ImportResult.Error(
+                return ImportResult.Error(
                     "数据库写入失败：" + (transactionFailure.message ?: "未知错误") +
                         "；章节文件已回滚到导入前，原数据未被覆盖"
                 )
             }
+
+            // 4.5) 事务成功后才清旧 journal。
+            // journal 回放不看 revision，旧记录会把刚恢复的正文一段段改回去（表现为"恢复成功但打开还是老内容"）。
+            // 清早了不行：事务失败回滚时 .bak 只恢复主文件，journal 一清，导入前的未落盘编辑就彻底没了。
+            bundle.chapters.forEach { chapterFiles.clearJournal(it.id) }
 
             chapterFiles.deleteOtherThan(bundle.chapters.map { it.id }.toSet())
 
@@ -415,11 +429,11 @@ class BackupService(
             bundle.settings["font_size"]?.let { name ->
                 runCatching { settings.setFontSize(FontSizePreset.valueOf(name)) }
             }
-            bundle.settings["notes_enabled"]?.let { settings.setNotesEnabled(it.toBoolean()) }
             // 导出里有这两个键，恢复时也得写回去，否则换机后静默回默认值
             bundle.settings["allow_cleartext_http"]?.let { settings.setAllowCleartextHttp(it.toBoolean()) }
-            bundle.settings["fps_overlay"]?.let { settings.setFpsOverlay(it.toBoolean()) }
             bundle.apiKey?.takeIf { it.isNotBlank() }?.let { aiConfig.saveApiKey(it) }
+            // 清掉被替换章节的旧检查报告：chapterId 不变，不清的话导入后旧清单会原地复活
+            bundle.chapters.forEach { runCatching { checkReports.clear(it.id) } }
 
             ImportResult.Ok(
                 BackupPreview(
@@ -577,7 +591,7 @@ class BackupService(
                 builder.append("# ").append(work.title).append("\n\n")
                 chapters.forEach { chapter ->
                     builder.append("## ").append(chapter.title).append("\n\n")
-                    runCatching { chapterFiles.read(chapter.id) }
+                    runCatching { chapterFiles.readWithJournal(chapter.id) }
                         .getOrNull()
                         ?.blocks
                         ?.forEach { block ->
@@ -588,7 +602,7 @@ class BackupService(
                 builder.append(work.title).append("\n\n")
                 chapters.forEach { chapter ->
                     builder.append(chapter.title).append("\n\n")
-                    runCatching { chapterFiles.read(chapter.id) }
+                    runCatching { chapterFiles.readWithJournal(chapter.id) }
                         .getOrNull()
                         ?.blocks
                         ?.forEach { block ->
@@ -604,7 +618,8 @@ class BackupService(
     }
 
     suspend fun clearAll(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        WriteGate.mutex.withLock {
+        val result = runCatching {
             writeLocalBackup()
             db.workDao().observeAll().first().forEach { work ->
                 // 先删正文文件（.json/.bak/.journal/.json.import 与快照目录）再删 DB 行，
@@ -620,10 +635,17 @@ class BackupService(
             chapterFiles.deleteAllSnapshots()
             db.snapshotDao().deleteAll()
             db.noteDao().deleteAll()
+            db.noteRelationDao().deleteAll()
+            db.noteChangeDao().deleteAll()
             db.outlineDao().deleteAll()
             // 以前漏了伏笔表：清空后「未回收伏笔」还会从幽灵数据里冒出来
             db.foreshadowingDao().deleteAll()
             historyStore.clear()
+            checkReports.clearAll()
+        }
+        // 清空也要换代：编辑器里的旧正文不能再落进空库/新库
+        if (result.isSuccess) WriteGate.bumpEpoch()
+        result
         }
     }
 
@@ -642,7 +664,8 @@ class BackupService(
         summary = summary,
         revision = revision,
         updatedAt = updatedAt,
-        blocks = blocks
+        blocks = blocks,
+        volumeId = volumeId
     )
 
     private fun OutlineNodeEntity.toBackup() = OutlineBackup(
@@ -668,7 +691,10 @@ class BackupService(
         dueChapterId = dueChapterId,
         paidChapterId = paidChapterId,
         status = status,
-        priority = priority
+        priority = priority,
+        evidenceText = evidenceText,
+        evidenceChapterId = evidenceChapterId,
+        evidenceRevision = evidenceRevision
     )
 
     private fun NoteEntity.toBackup() = NoteBackup(
@@ -684,15 +710,16 @@ class BackupService(
         createdAtMs = createdAtMs,
         updatedAtMs = updatedAtMs,
         sourceNoteId = sourceNoteId,
-        fromChapterId = fromChapterId
+        fromChapterId = fromChapterId,
+        injection = injection,
+        exclusionWords = exclusionWords,
+        fieldHidden = fieldHidden
     )
 
     private fun AppSettings.toMap(): Map<String, String> = mapOf(
         "theme" to theme.name,
         "font_size" to fontSize.name,
-        "notes_enabled" to notesEnabled.toString(),
-        "allow_cleartext_http" to allowCleartextHttp.toString(),
-        "fps_overlay" to fpsOverlay.toString()
+        "allow_cleartext_http" to allowCleartextHttp.toString()
     )
 
     private companion object {

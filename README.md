@@ -22,10 +22,10 @@
 
 ## 下载
 
-- **下载 APK**（4.05 MB，versionCode 101）：
-  - 发布资产（推荐）：[creative-workbench-1.0.1.apk](https://github.com/dmqfg123/creative-workbench/releases/download/v1.0.1/creative-workbench-1.0.1.apk)
-  - 仓库内备份：[release/creative-workbench-1.0.1.apk](https://github.com/dmqfg123/creative-workbench/blob/main/release/creative-workbench-1.0.1.apk?raw=true)
-- 发布页：[Releases · v1.0.1](https://github.com/dmqfg123/creative-workbench/releases/tag/v1.0.1)
+- **下载 APK**（4.27 MB，versionCode 144）：
+  - 发布资产（推荐）：[creative-workbench-1.4.4.apk](https://github.com/dmqfg123/creative-workbench/releases/download/v1.4.4/creative-workbench-1.4.4.apk)
+  - 仓库内备份：[release/creative-workbench-1.4.4.apk](https://github.com/dmqfg123/creative-workbench/blob/main/release/creative-workbench-1.4.4.apk?raw=true)
+- 发布页：[Releases · v1.4.4](https://github.com/dmqfg123/creative-workbench/releases/tag/v1.4.4)
 
 > 侧载安装：Android 13+，允许「安装未知来源应用」。首次启动后到「更多 → AI 助手」填 Base URL 与 API Key。
 
@@ -68,12 +68,12 @@ app/src/main/java/com/creativeworkbench/writer/
 ├── core/        数据（Room/文件/journal）、AI（客户端/上下文/工具/检索）、备份、设置
 ├── ui/          编辑器、书架、笔记、大纲、AI 面板与对话、导入、设置
 └── MainActivity.kt
-app/src/test/    124 条单元测试
+app/src/test/    180 条单元测试
 ~~~
 
 ## 状态
 
-1.0.1 已在真机（Redmi Note 11 5G / Android 13 / HyperOS）日常使用；124 条单测全绿。
+1.4.4 已在真机（Redmi Note 11 5G / Android 13 / HyperOS）日常使用；180 条单测全绿。
 已知待办见 Issues，取舍理由见项目文档与 `docs/`。
 
 ## 参与

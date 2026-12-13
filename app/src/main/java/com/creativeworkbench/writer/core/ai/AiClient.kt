@@ -28,7 +28,9 @@ data class AiUsage(
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
     val cacheHitTokens: Int = 0,
-    val cacheMissTokens: Int = 0
+    val cacheMissTokens: Int = 0,
+    /** 思考模式消耗的推理 token（计入 completion，官方在 completion_tokens_details.reasoning_tokens 返回）。 */
+    val reasoningTokens: Int = 0
 ) {
     val hasCacheInfo: Boolean get() = cacheHitTokens > 0 || cacheMissTokens > 0
     val totalTokens: Int get() = promptTokens + completionTokens
@@ -38,12 +40,16 @@ data class AiUsage(
         get() = if (promptTokens <= 0) 0.0 else cacheHitTokens.toDouble() / promptTokens
 
     /**
-     * 按 DeepSeek 官方价目（deepseek-flash，高峰价，2026-11 口径）估算本次花费（元）：
-     * 输入命中 $0.006/M、未命中 $0.30/M、输出 $1.20/M，按 1 美元 ≈ 7.1 元折算；
-     * 低谷价是高峰的一半，deepseek-v4-pro 约为 3–4 倍。价格会变，只当量级参考。
+     * DeepSeek 官方价目（deepseek-flash，2026-11 人民币口径，单位：元/百万 token）：
+     * 高峰 命中 0.04 / 未命中 2 / 输出 8；空闲 一律半价（0.02 / 1 / 4）。
+     * 高峰=北京时间工作日 9–12、14–18。这里按调用时刻判断；价格会变，只当参考。
+     * @param highPeak 是否按高峰价，默认按当前北京时间自动判断。
      */
-    fun estimatedCostCny(): Double =
-        (cacheMissTokens * 2.13 + cacheHitTokens * 0.043 + completionTokens * 8.52) / 1_000_000.0
+    fun estimatedCostCny(model: String = "deepseek-flash", highPeak: Boolean? = null): Double {
+        val peak = highPeak ?: DeepSeekPricing.isPeakNow()
+        val (hit, miss, out) = DeepSeekPricing.rates(model, peak)
+        return (cacheMissTokens * miss + cacheHitTokens * hit + completionTokens * out) / 1_000_000.0
+    }
 
     operator fun plus(other: AiUsage?): AiUsage {
         if (other == null) return this
@@ -51,8 +57,35 @@ data class AiUsage(
             promptTokens = promptTokens + other.promptTokens,
             completionTokens = completionTokens + other.completionTokens,
             cacheHitTokens = cacheHitTokens + other.cacheHitTokens,
-            cacheMissTokens = cacheMissTokens + other.cacheMissTokens
+            cacheMissTokens = cacheMissTokens + other.cacheMissTokens,
+            reasoningTokens = reasoningTokens + other.reasoningTokens
         )
+    }
+}
+
+/** DeepSeek 计价口径（2026-11 起人民币价）。仅供界面估算，实际以账单为准。 */
+object DeepSeekPricing {
+    /** 元 / 百万 token：命中输入、未命中输入、输出。 */
+    fun rates(model: String, peak: Boolean): Triple<Double, Double, Double> {
+        val pro = model.trim().lowercase().contains("pro")
+        return if (pro) {
+            if (peak) Triple(0.30, 9.0, 27.0) else Triple(0.15, 4.5, 13.5)
+        } else {
+            if (peak) Triple(0.04, 2.0, 8.0) else Triple(0.02, 1.0, 4.0)
+        }
+    }
+
+    /** 北京时间（UTC+8）工作日 9–12、14–18 为高峰，其余含周末为空闲。 */
+    fun isPeakNow(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+        cal.timeInMillis = nowMillis
+        return when (cal.get(java.util.Calendar.DAY_OF_WEEK)) {
+            java.util.Calendar.SATURDAY, java.util.Calendar.SUNDAY -> false
+            else -> {
+                val h = cal.get(java.util.Calendar.HOUR_OF_DAY)
+                h in 9..11 || h in 14..17
+            }
+        }
     }
 }
 
@@ -147,14 +180,18 @@ class AiClient {
                             retryAfter = AiFailure.retryAfterMs(response.header("Retry-After"))
                         )
                     } else if (stream) {
-                        readStream(response, hooks!!) { emitted += it }
+                        // 流式必须有回调：没有就说明调用方写错了，别用 !! 炸成「网络错误」再重试
+                        val streamHooks = hooks
+                            ?: return@withContext AiCallResult.Error("内部错误：流式请求缺少回调")
+                        readStream(response, streamHooks) { emitted += it }
                     } else {
                         readOnce(response)
                     }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (error: Throwable) {
+            } catch (error: Exception) {
+                // 只兜 Exception：OutOfMemoryError / StackOverflowError 这类 Error 吞掉再重试只会更糟
                 Attempt.Transport(error)
             } finally {
                 cancelHandle?.dispose()
@@ -204,7 +241,17 @@ class AiClient {
         val parsed = runCatching { JSONObject(body) }.getOrNull()
             ?: return Attempt.Fail("返回内容不是合法 JSON（前 120 字）：" + body.take(120), false, null)
         parsed.optJSONObject("error")?.let { error ->
-            return Attempt.Fail(error.optString("message").ifBlank { "服务端返回错误" }, true, null)
+            // HTTP 200 + error body 是兼容代理常见写法：业务错误（Key/余额/参数）一律不重试，
+            // 否则一次请求会变成 6 次全价调用。只有限流/服务端/资源不足才值得退避重发。
+            val type = error.optString("type").ifBlank { error.optString("code") }.lowercase()
+            val retryable = type.contains("rate_limit") || type == "api_error" ||
+                type.contains("timeout") || type.contains("server") ||
+                type.contains("resource")
+            return Attempt.Fail(
+                error.optString("message").ifBlank { "服务端返回错误" },
+                retryable,
+                null
+            )
         }
         val choice = parsed.optJSONArray("choices")?.optJSONObject(0)
         val message = choice?.optJSONObject("message")
@@ -236,6 +283,9 @@ class AiClient {
         )
     }
 
+    /** 流式结束判定：正常结束至少要收到 [DONE] 或 finish_reason 之一。 */
+    internal fun streamEndedCleanly(sawDone: Boolean, finish: String?): Boolean = sawDone || finish != null
+
     /** SSE：逐行读 data: {...}，把 delta.content 增量吐出去；中途的 error 事件当失败。 */
     private fun readStream(
         response: okhttp3.Response,
@@ -246,6 +296,7 @@ class AiClient {
             ?: return Attempt.Fail("流式响应为空", true, null)
         val builder = StringBuilder()
         var finish: String? = null
+        var sawDone = false
         var usage: AiUsage? = null
         // 流式下 tool_calls 是分片到达的：id/name 可能只在第一片，arguments 一片一片拼。
         val toolAccumulator = LinkedHashMap<Int, MutableToolCall>()
@@ -256,7 +307,10 @@ class AiClient {
             if (!line.startsWith("data:")) continue
             val payload = line.removePrefix("data:").trim()
             if (payload.isEmpty()) continue
-            if (payload == "[DONE]") break
+            if (payload == "[DONE]") {
+                sawDone = true
+                break
+            }
             val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
             chunk.optJSONObject("error")?.let { error ->
                 return Attempt.Fail(
@@ -302,6 +356,15 @@ class AiClient {
         }
         if (finish == "aborted") {
             return Attempt.Fail("请求被中止（aborted），重试也没用；稍后再试。", false, null)
+        }
+        // 连接被对端掐断时 readUtf8Line() 返回 null，之前会被当成正常完成，半截正文进小说。
+        // 正常结束至少要有 [DONE] 或 finish_reason 之一。
+        if (!streamEndedCleanly(sawDone, finish)) {
+            return Attempt.Fail(
+                "流被中断（没收到结束标记），这次内容不完整；可以重试。",
+                builder.isEmpty(),
+                null
+            )
         }
         val toolCalls = toolAccumulator.values
             .filter { it.name.isNotBlank() }
@@ -418,11 +481,18 @@ class AiClient {
      * 原始 body 只保留 160 字：402/429 这类错误 body 很长，塞进面板没人看。
      */
     internal fun describeHttpError(code: Int, body: String): String {
-        val detail = body.take(160).replace("\n", " ")
+        // 只回显解析出的 message：网关错误体可能把请求内容（含正文/Key 片段）原样带回来
+        val parsedMessage = runCatching {
+            JSONObject(body).optString("message").takeIf { it.isNotBlank() }
+        }.getOrNull()
+        val detail = parsedMessage?.take(160)?.replace("\n", " ")
+            ?: "（服务端未给出具体原因）"
+        // 关键词判定仍看原始 body：非 JSON 的网关文案（"maximum context length…"）也要认出来
+        val keywordSource = (parsedMessage ?: body).lowercase()
         return when (code) {
-            400 -> if (detail.contains("context", ignoreCase = true) ||
-                detail.contains("too long", ignoreCase = true) ||
-                detail.contains("maximum", ignoreCase = true)
+            400 -> if (keywordSource.contains("context") ||
+                keywordSource.contains("too long") ||
+                keywordSource.contains("maximum")
             ) {
                 "这次带的上下文超过了模型上限。把设定精简一点，或检查是不是把整本书都带上了。"
             } else {
@@ -454,11 +524,15 @@ class AiClient {
         } else {
             (json.optInt("prompt_tokens", 0) - hit).coerceAtLeast(0)
         }
+        // 思考模式的推理 token 计入 completion，官方单独给在 completion_tokens_details 里
+        val reasoning = json.optJSONObject("completion_tokens_details")
+            ?.optInt("reasoning_tokens", 0) ?: 0
         return AiUsage(
             promptTokens = json.optInt("prompt_tokens", 0),
             completionTokens = json.optInt("completion_tokens", 0),
             cacheHitTokens = hit,
-            cacheMissTokens = miss
+            cacheMissTokens = miss,
+            reasoningTokens = reasoning
         )
     }
 

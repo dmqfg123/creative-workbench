@@ -1,8 +1,7 @@
 package com.creativeworkbench.writer.core.ai
 
 /**
- * 第一版三个内置动作。导入的动作包走同一套 AiActionSpec 字段。
- * 提示词写死在这里：内置动作不依赖外部文件，导入包才读 prompts 目录下的 md。
+ * 内置动作全部写死在这里：不读外部提示词文件，也没有可导入的动作包（1.0.6 已删除）。
  */
 object AiActions {
     const val CONTINUE = "builtin.continue"
@@ -23,7 +22,6 @@ object AiActions {
                 ContextSlot.SettingNotes,
                 ContextSlot.MaterialNotes
             ),
-            promptFile = "builtin/continue",
             result = ResultKind.Text,
             write = WriteTarget.BodyAppend,
             whenCondition = ActionWhen.NoSelection,
@@ -40,7 +38,6 @@ object AiActions {
                 ContextSlot.SettingNotes,
                 ContextSlot.MaterialNotes
             ),
-            promptFile = "builtin/rewrite",
             result = ResultKind.Diff,
             write = WriteTarget.BodyReplaceSelection,
             whenCondition = ActionWhen.HasSelection,
@@ -56,7 +53,6 @@ object AiActions {
                 ContextSlot.SettingNotes,
                 ContextSlot.MaterialNotes
             ),
-            promptFile = "builtin/expand",
             result = ResultKind.Diff,
             write = WriteTarget.BodyReplaceSelection,
             whenCondition = ActionWhen.HasSelection,
@@ -72,7 +68,6 @@ object AiActions {
                 ContextSlot.ChapterSummaries,
                 ContextSlot.SettingNotes
             ),
-            promptFile = "builtin/summary",
             result = ResultKind.Text,
             write = WriteTarget.None,
             whenCondition = ActionWhen.ChapterNotEmpty,
@@ -88,7 +83,6 @@ object AiActions {
                 ContextSlot.ChapterSummaries,
                 ContextSlot.SettingNotes
             ),
-            promptFile = "builtin/check",
             result = ResultKind.IssueList,
             write = WriteTarget.None,
             whenCondition = ActionWhen.ChapterNotEmpty,

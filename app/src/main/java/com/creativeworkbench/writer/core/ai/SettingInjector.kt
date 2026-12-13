@@ -47,17 +47,19 @@ object SettingInjector {
         notes: List<NoteEntity>,
         scanText: String,
         cap: Int,
-        preserveOrder: Boolean = false
+        preserveOrder: Boolean = false,
+        /** 调用方已经渲染好的文本（含章节变更/关系）；没有就走默认 render。 */
+        rendered: Map<String, String> = emptyMap()
     ): InjectionResult {
         if (notes.isEmpty()) return InjectionResult(emptyList(), emptyList(), 0, cap)
         val scored = notes.map { note ->
-            val text = render(note)
+            val text = rendered[note.id] ?: render(note)
             SettingHit(
                 note = note,
                 text = text,
                 tokens = TokenEstimator.estimate(text),
                 hits = countHits(note, scanText),
-                pinned = note.pinned
+                pinned = isAlways(note)
             )
         }
         val sorted = if (preserveOrder) {
@@ -77,7 +79,9 @@ object SettingInjector {
         // 置顶条目 = SillyTavern 的 constant（常驻）：先装、且不参与预算淘汰。
         // 以前置顶只影响排序，预算满了一样被砍——用户把一条设为「置顶」，结果它没进上下文。
         // 常驻条目通常就几条，硬留的代价可控；真的太多时由调用方在预览里看到「设定超预算」。
-        val (always, rest) = if (preserveOrder) listOf<SettingHit>() to sorted else sorted.partition { it.pinned }
+        // 常驻条目无论哪种排序方式都先装：自动模式（preserveOrder）以前把常驻当普通条目排队，
+        // 预算一满就被砍，「常驻」形同虚设。
+        val (always, rest) = sorted.partition { it.pinned }
         always.forEach { hit ->
             kept.add(hit)
             used += hit.tokens
@@ -106,6 +110,9 @@ object SettingInjector {
      * 否则用户会看到「显示命中了 3 条，实际只注入了 2 条」这种没法解释的差异。
      */
     fun countHits(note: NoteEntity, text: String): Int = MentionIndex.countIn(note, text)
+
+    /** 三档注入：always 常驻、auto 命中才进、never 从不。兼容旧数据（pinned=1 视为 always）。 */
+    fun isAlways(note: NoteEntity): Boolean = note.injection == "always" || note.pinned
 
     /** 条目渲染成提示词里的样子；设定与素材共用。 */
     fun render(note: NoteEntity): String {

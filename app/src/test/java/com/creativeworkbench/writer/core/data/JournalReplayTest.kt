@@ -1,6 +1,8 @@
 package com.creativeworkbench.writer.core.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -77,5 +79,29 @@ class JournalReplayTest {
         val result = JournalReplay.apply(base, listOf(layout(1)))
         assertEquals(1, result.size)
         assertEquals("", result[0].text)
+    }
+
+    @Test
+    fun aiMarkerSurvivesReplay() {
+        // 崩溃恢复后 AI 段落色条不能凭空消失（2026-12-13 修复）
+        val aiBase = listOf(Block("a", "AI 写的", true), Block("b", "手写的"))
+        val records = listOf(
+            block(1, "a", "AI 写的（改过）").copy(ai = true),
+            layout(2, "a", "c"),
+            block(3, "c", "新 AI 段").copy(ai = true)
+        )
+        val result = JournalReplay.apply(aiBase, records)
+        assertEquals(listOf("a", "c"), result.map { it.id })
+        assertTrue("已有段的 ai 标记要保留", result[0].ai)
+        assertTrue("新增段的 ai 标记要保留", result[1].ai)
+    }
+
+    @Test
+    fun legacyRecordWithoutAiFieldDefaultsToFalse() {
+        val result = JournalReplay.apply(
+            listOf(Block("a", "原文", true)),
+            listOf(block(1, "a", "新文本"))
+        )
+        assertFalse("旧 journal 没有 ai 字段，回放按 false 处理", result[0].ai)
     }
 }

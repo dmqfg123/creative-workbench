@@ -7,7 +7,6 @@ enum class ContextSlot { Chapter, PrevChapterTail, ChapterSummaries, SettingNote
 enum class ResultKind { Text, Diff, IssueList }
 enum class WriteTarget { BodyAppend, BodyReplaceSelection, None }
 enum class ActionWhen { Always, HasSelection, NoSelection, ChapterNotEmpty }
-enum class ActionSource { Builtin, Imported }
 
 /**
  * 正文要带多少给 AI。用户抱怨「不能选引用多少正文」——
@@ -35,13 +34,10 @@ data class AiActionSpec(
     val id: String,
     val name: String,
     val context: List<ContextSlot>,
-    val promptFile: String,
     val result: ResultKind,
     val write: WriteTarget,
     val whenCondition: ActionWhen,
     val priority: Int,
-    val source: ActionSource = ActionSource.Builtin,
-    val packId: String? = null,
     val tuning: ActionTuning = ActionTuning()
 )
 
@@ -103,7 +99,7 @@ object ModelCatalog {
 
     val presets = listOf(
         ModelPreset("deepseek-flash", "deepseek-flash", "100 万字上下文，写作默认"),
-        ModelPreset("deepseek-v4-pro", "deepseek-v4-pro", "推理更强，价格约 4 倍")
+        ModelPreset("deepseek-v4-pro", "deepseek-v4-pro", "旧模型，官方计划下线，不建议默认")
     )
 
     /**

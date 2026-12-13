@@ -20,7 +20,9 @@ import com.creativeworkbench.writer.core.ai.WebSearchHit
 import com.creativeworkbench.writer.core.ai.WebSearchOutcome
 import com.creativeworkbench.writer.core.data.NoteEntity
 import com.creativeworkbench.writer.core.data.NoteKind
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -100,15 +102,33 @@ class AiChatViewModel(
         "chat-" + (workId ?: "none") + ".json"
     )
 
+    /** 已应用的写入提案键（target|title），随对话落盘；必须声明在 init 之前（否则构造期 NPE）。 */
+    private val appliedProposalKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     init {
-        _state.update { it.copy(configured = configStore.isConfigured(), turns = loadTurns()) }
+        // 读历史是文件 IO + JSON 解析：放在构造里（主线程）冷启动会掉帧，挪到 IO
+        _state.update { it.copy(configured = configStore.isConfigured()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val (turns, keys) = loadChatData()
+            appliedProposalKeys.addAll(keys)
+            withContext(Dispatchers.Main) { _state.update { it.copy(turns = turns) } }
+        }
     }
 
-    private fun loadTurns(): List<ChatTurn> = runCatching {
-        if (!chatFile.exists()) return emptyList()
-        val array = org.json.JSONArray(chatFile.readText())
-        (0 until array.length()).mapNotNull { index ->
-            val item = array.optJSONObject(index) ?: return@mapNotNull null
+    /**
+     * 兼容两种落盘格式：
+     * - 新格式：{"turns":[...], "appliedKeys":[...]}——提案幂等键随对话一起持久化
+     * - 旧格式：[...]（纯数组）——只有对话，没有幂等键
+     */
+    private fun loadChatData(): Pair<List<ChatTurn>, Set<String>> = runCatching {
+        if (!chatFile.exists()) return emptyList<ChatTurn>() to emptySet()
+        val text = chatFile.readText()
+        val root = org.json.JSONObject(text)
+        val turnsArray = root.optJSONArray("turns") ?: runCatching {
+            org.json.JSONArray(text) // 旧格式：整个文件就是数组
+        }.getOrNull() ?: org.json.JSONArray()
+        val turns = (0 until turnsArray.length()).mapNotNull { index ->
+            val item = turnsArray.optJSONObject(index) ?: return@mapNotNull null
             ChatTurn(
                 id = item.optString("id"),
                 role = item.optString("role"),
@@ -116,20 +136,33 @@ class AiChatViewModel(
                 streaming = false
             )
         }
-    }.getOrDefault(emptyList())
+        val keysArray = root.optJSONArray("appliedKeys")
+        val keys = if (keysArray == null) emptySet() else
+            (0 until keysArray.length()).mapNotNull { keysArray.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
+        turns to keys
+    }.getOrDefault(emptyList<ChatTurn>() to emptySet())
 
-    private fun persistTurns(turns: List<ChatTurn>) {
-        runCatching {
-            val array = org.json.JSONArray()
-            turns.filter { !it.streaming && it.text.isNotBlank() }.takeLast(60).forEach { turn ->
-                array.put(
-                    org.json.JSONObject()
-                        .put("id", turn.id)
-                        .put("role", turn.role)
-                        .put("text", turn.text)
-                )
+    private fun loadTurns(): List<ChatTurn> = loadChatData().first
+
+    /** 落盘放 IO：一次回答可能几十 KB，写文件卡在主线程就是「回答完卡一下」。 */
+    private fun persistTurns(turns: List<ChatTurn>, keys: Set<String> = appliedProposalKeys.toSet()) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val array = org.json.JSONArray()
+                turns.filter { !it.streaming && it.text.isNotBlank() }.takeLast(60).forEach { turn ->
+                    array.put(
+                        org.json.JSONObject()
+                            .put("id", turn.id)
+                            .put("role", turn.role)
+                            .put("text", turn.text)
+                    )
+                }
+                // 幂等键和对话写在同一份文件：应用提案后进程被杀，重开也不会重复建提案。
+                val root = org.json.JSONObject()
+                    .put("turns", array)
+                    .put("appliedKeys", org.json.JSONArray(keys))
+                chatFile.writeText(root.toString())
             }
-            chatFile.writeText(array.toString())
         }
     }
 
@@ -141,13 +174,48 @@ class AiChatViewModel(
 
     fun setToolsEnabled(enabled: Boolean) = _state.update { it.copy(toolsEnabled = enabled) }
 
+    /**
+     * 改前面问过的话并重发：这条提问之后的轮次全部作废（同 ChatGPT 的「编辑并重新发送」）。
+     * 截断必须发生在 send 之前——历史取的是 turns，先截断再问，模型看到的就是改过的那条。
+     */
+    fun editAndResend(turnId: String, newText: String) {
+        val question = newText.trim()
+        if (question.isEmpty() || _state.value.sending) return
+        val index = _state.value.turns.indexOfFirst { it.id == turnId && it.role == "user" }
+        if (index < 0) return
+        job?.cancel()
+        _state.update { it.copy(turns = it.turns.take(index), sending = false, error = null) }
+        send(question)
+    }
+
+    /**
+     * 失败重试：把「上一轮已经做完的工具步骤」写进提示词，再从最后一条提问重跑。
+     * 不做真正的幂等（工具本身没有幂等键），但至少不会让模型从零开始把同一件事再做一遍。
+     */
+    fun retryLast() {
+        val turns = _state.value.turns
+        val lastUser = turns.lastOrNull { it.role == "user" } ?: return
+        val done = turns.filter { it.role == "assistant" }
+            .flatMap { it.toolRuns }
+            .filter { it.ok }
+            .map { it.label }
+            .distinct()
+        val note = if (done.isEmpty()) "" else
+            "上一轮已经完成的步骤：" + done.joinToString("；") + "。这些不要重复执行，从失败处继续。"
+        job?.cancel()
+        val index = turns.indexOfFirst { it.id == lastUser.id }
+        if (index < 0) return
+        _state.update { it.copy(turns = it.turns.take(index), sending = false, error = null) }
+        send(lastUser.text, note)
+    }
+
     fun clear() {
         job?.cancel()
         _state.update { it.copy(turns = emptyList(), sending = false, error = null, proposals = emptyList()) }
         runCatching { chatFile.delete() }
     }
 
-    fun send(text: String) {
+    fun send(text: String, contextNote: String = "") {
         val question = text.trim()
         if (question.isEmpty() || _state.value.sending) return
         if (!configStore.isConfigured()) {
@@ -169,8 +237,8 @@ class AiChatViewModel(
         }
         job?.cancel()
         job = viewModelScope.launch {
-            val config = configStore.config()
-            val apiKey = configStore.apiKey()
+            val config = withContext(Dispatchers.IO) { configStore.config() }
+            val apiKey = withContext(Dispatchers.IO) { configStore.apiKey() }
             var hits: List<WebSearchHit> = emptyList()
             var searchNote = ""
             // DeepSeek 的 deepseek_web_search 是服务端工具：不用本地搜，模型自己决定上不上网，
@@ -188,7 +256,8 @@ class AiChatViewModel(
                             query = question,
                             provider = provider,
                             apiKey = configStore.searchKey(),
-                            customUrl = configStore.customSearchUrl()
+                            customUrl = configStore.customSearchUrl(),
+                            allowCleartext = config.allowCleartextHttp
                         )
                     ) {
                         is WebSearchOutcome.Ok -> {
@@ -220,14 +289,7 @@ class AiChatViewModel(
             // 只有当作者在设置里打开「本机私用声明」时才附上。
             val withPrivateNote = container.settings
                 .aiPref("private_use_note", "false").toBoolean()
-            // 作者为当前模型配的提示词（默认空）。按模型 id 存，换模型自动换掉。
-            val modelPrompt = container.settings
-                .aiPref("model_prompt:" + configStore.config().model.trim(), "")
             val system = buildString {
-                if (modelPrompt.isNotBlank()) {
-                    append(modelPrompt.trim())
-                    append('\n')
-                }
                 if (withPrivateNote) {
                     append(com.creativeworkbench.writer.core.ai.AiActions.PRIVATE_USE_NOTE)
                     append('\n')
@@ -245,27 +307,21 @@ class AiChatViewModel(
                 .takeLast(12)
                 .filter { it.role == "user" || it.role == "assistant" }
                 .map { ChatMessage(it.role, it.text) }
-            val postHistory = container.settings
-                .aiPref("post_history:" + config.model.trim(), "").trim()
             val payload = buildString {
+                if (contextNote.isNotBlank()) {
+                    appendLine(contextNote)
+                    appendLine()
+                }
                 if (searchNote.isNotBlank()) {
                     appendLine(searchNote)
                     appendLine()
                 }
                 append(question)
-                if (postHistory.isNotEmpty()) {
-                    appendLine()
-                    appendLine()
-                    append(postHistory)
-                }
             }
             val messages = mutableListOf<ChatMessage>()
             if (system.isNotBlank()) messages.add(ChatMessage("system", system))
             messages.addAll(history)
             messages.add(ChatMessage("user", payload))
-            val prefill = container.settings
-                .aiPref("prefill:" + config.model.trim(), "").trim()
-            if (prefill.isNotEmpty()) messages.add(ChatMessage("assistant", prefill))
 
             // 工具：只有选了作品才有意义（读不到项目数据时给工具反而让它乱试）。
             val specs = if (useTools) projectTools.specs() else null
@@ -374,6 +430,17 @@ class AiChatViewModel(
                                                 true
                                             )
                                         )
+                                        // 幂等键：同一目标 + 同一标题的写入提案，应用过就不再重复生成
+                                        val key = outcome.proposal.target + "|" + outcome.proposal.title
+                                        if (key in appliedProposalKeys) {
+                                            messages.add(
+                                                ChatMessage(
+                                                    "tool",
+                                                    "这条写入之前已经应用过（" + key + "），已跳过，不重复创建。",
+                                                    toolCallId = call.id
+                                                )
+                                            )
+                                        } else {
                                         _state.update { it.copy(proposals = it.proposals + outcome.proposal) }
                                         messages.add(
                                             ChatMessage(
@@ -386,6 +453,7 @@ class AiChatViewModel(
                                                 toolCallId = call.id
                                             )
                                         )
+                                        }
                                     }
                                     is ToolOutcome.Failure -> {
                                         allRuns.add(
@@ -463,6 +531,11 @@ class AiChatViewModel(
         if (proposal.applied) return
         // 先占位再起协程：第二次点击直接返回
         if (!applying.add(id)) return
+        // 幂等键在「进入 apply」时就占位并落盘，不是等 onSuccess：
+        // 否则写入成功但进程立刻被杀，键没落盘，重启重试会重复建提案。
+        val key = proposal.target + "|" + proposal.title
+        appliedProposalKeys.add(key)
+        persistTurns(_state.value.turns)
         viewModelScope.launch {
             runCatching { projectTools.apply(proposal) }
                 .onSuccess { message ->
@@ -477,6 +550,9 @@ class AiChatViewModel(
                     }
                 }
                 .onFailure { error ->
+                    // 写入没成功就撤销占位，否则这条提案以后再也建不出来
+                    appliedProposalKeys.remove(key)
+                    persistTurns(_state.value.turns)
                     _state.update { state ->
                         state.copy(
                             proposals = state.proposals.map {

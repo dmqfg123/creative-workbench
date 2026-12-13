@@ -1,5 +1,6 @@
 package com.creativeworkbench.writer.core.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -38,7 +39,18 @@ data class ChapterEntity(
     val note: String = "",
     val summary: String? = null,
     val revision: Long = 0L,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /** 所属卷（1.4.0 起）。null = 未分卷，老数据迁移后归入「第一卷」。 */
+    val volumeId: String? = null
+)
+
+/** 卷：目录页的一级分组，不参与正文与注入（只影响组织与导出的卷标题）。 */
+@Entity(tableName = "volumes", indices = [Index("workId")])
+data class VolumeEntity(
+    @PrimaryKey val id: String,
+    val workId: String,
+    val title: String,
+    val orderIndex: Int
 )
 
 @Entity(tableName = "notes", indices = [Index("workId"), Index("kind")])
@@ -52,6 +64,9 @@ data class NoteEntity(
     val tags: String = "",
     val aiReference: Boolean = false,
     val pinned: Boolean = false,
+    /** 进 AI 上下文的方式：always 常驻 / auto 命中才进 / never 从不。 */
+    @ColumnInfo(defaultValue = "auto")
+    val injection: String = "auto",
     val createdAtMs: Long,
     val updatedAtMs: Long,
     val sourceNoteId: String? = null,
@@ -59,7 +74,35 @@ data class NoteEntity(
      * 这条设定从哪一章开始生效（null = 全篇生效）。
      * 抄 Novelcrafter 的 Codex Progressions：写在某章里的设定增量，不该在更早的章节里出现。
      */
-    val fromChapterId: String? = null
+    val fromChapterId: String? = null,
+    /** 提及排除词：逗号分隔，出现这些词不算命中（同名不同义，如"黎明"）。 */
+    @ColumnInfo(defaultValue = "''")
+    val exclusionWords: String = "",
+    /** 字段级 AI 开关：被隐藏的字段名 JSON 数组，如 ["秘密","目标"]。 */
+    @ColumnInfo(defaultValue = "''")
+    val fieldHidden: String = ""
+)
+
+@Entity(tableName = "note_relations", indices = [Index("fromId"), Index("toId")])
+data class NoteRelationEntity(
+    @PrimaryKey val id: String,
+    val fromId: String,
+    val toId: String,
+    /** 关系标签：盟友/敌对/持有/位于/父子… */
+    val label: String = "",
+    val createdAtMs: Long
+)
+
+/** 设定在某一章起的变化（Novelcrafter 的 Progressions）：只对该章及之后生效。 */
+@Entity(tableName = "note_changes", indices = [Index("noteId"), Index("chapterId")])
+data class NoteChangeEntity(
+    @PrimaryKey val id: String,
+    val noteId: String,
+    val chapterId: String,
+    /** add = 追加一条；replace = 用这条替换基础描述（取当前章之前最近一条）。 */
+    val mode: String = "add",
+    val text: String,
+    val createdAtMs: Long
 )
 
 /**
@@ -105,19 +148,25 @@ data class ForeshadowingEntity(
     val dueChapterId: String? = null,
     val paidChapterId: String? = null,
     val status: String = "planted",
-    val priority: Int = 1
+    val priority: Int = 1,
+    /**
+     * 证据锚：埋设时的原文引用（回收/强化时拿来核对，避免记忆漂移）。
+     * 必须带 @ColumnInfo(defaultValue)：ALTER TABLE ADD COLUMN 的非空列必须有 SQL 默认值，
+     * 而 Room 迁移校验要求实体的 defaultValue 与建表语句一致，否则 5→6 升级直接崩。
+     */
+    @ColumnInfo(defaultValue = "''")
+    val evidenceText: String = "",
+    /** 这段引用来自哪一章。 */
+    val evidenceChapterId: String? = null,
+    /** 取引用时那一章的 revision：章改过就能发现「证据已过期」。 */
+    @ColumnInfo(defaultValue = "0")
+    val evidenceRevision: Long = 0L
 )
 
 @Entity(tableName = "settings")
 data class SettingEntity(
     @PrimaryKey val key: String,
     val value: String
-)
-
-@Entity(tableName = "modules")
-data class ModuleEntity(
-    @PrimaryKey val id: String,
-    val enabled: Boolean
 )
 
 @Entity(tableName = "snapshots", indices = [Index("chapterId")])

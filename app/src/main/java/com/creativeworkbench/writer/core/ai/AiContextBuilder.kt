@@ -4,7 +4,9 @@ import com.creativeworkbench.writer.core.data.Block
 import com.creativeworkbench.writer.core.data.ChapterEntity
 import com.creativeworkbench.writer.core.data.ChapterRepository
 import com.creativeworkbench.writer.core.data.ForeshadowingRepository
+import com.creativeworkbench.writer.core.data.MentionIndex
 import com.creativeworkbench.writer.core.data.NoteEntity
+import com.creativeworkbench.writer.core.data.NoteFields
 import com.creativeworkbench.writer.core.data.NoteKind
 import com.creativeworkbench.writer.core.data.NoteRepository
 import com.creativeworkbench.writer.core.data.OutlineNodeEntity
@@ -70,10 +72,8 @@ data class ContextOptions(
     val autoNoteIds: List<String> = emptyList(),
     /** 是否在 system 前加「本机私用」声明（设置项，默认关：让模型保持完全自由）。 */
     val privateUseNote: Boolean = false,
-    /** 作者为「当前模型」自定义的提示词（设置项，默认空）。留空就完全用自己的动作提示词。 */
-    val customPrompt: String = "",
-    /** 酒馆预设里的 post_history_instructions：放在最后一条 user 的末尾（酒馆就是这么用的）。 */
-    val postHistory: String = ""
+    /** 文风参考：从本书旧文抽 2–3 段随上下文发（只对续写/改写/扩写生效）。 */
+    val styleReference: Boolean = true
 )
 
 /**
@@ -101,6 +101,9 @@ class AiContextBuilder(
     ): PreparedContext {
         val chapterList = chapters.chapters(workId)
         val allNotes = noteRepository.observeAll().first()
+        // 1.1.0：关系与章节变更一次取全，避免逐条查询
+        val allRelations = runCatching { noteRepository.allRelations() }.getOrDefault(emptyList())
+        val allChanges = runCatching { noteRepository.allChanges() }.getOrDefault(emptyList())
         // 分槽比例只有 ContextBudget 里一份，别在这儿再算一遍——两处比例迟早会漂。
         val contextBudget = ContextBudget.from(config.profile)
         val budget = contextBudget.budgetTokens.coerceAtLeast(1024)
@@ -124,7 +127,11 @@ class AiContextBuilder(
          */
         fun admits(note: NoteEntity): Boolean = when (options.noteMode) {
             NoteContextMode.Off -> false
-            NoteContextMode.Auto -> note.id in autoIds && note.id !in options.excludedNoteIds
+            // 「常驻」不依赖 AI 挑选：没被挑中也必须进（否则三档里的常驻在自动模式下等于没设）
+            // 「仅手动」反过来：自动模式一律不带，只能靠「全部/手动」模式手动勾。
+            NoteContextMode.Auto -> note.injection != "manual" &&
+                (note.id in autoIds || SettingInjector.isAlways(note)) &&
+                note.id !in options.excludedNoteIds
             NoteContextMode.All, NoteContextMode.Manual -> note.id !in options.excludedNoteIds
         }
 
@@ -138,6 +145,42 @@ class AiContextBuilder(
             return currentOrder >= fromOrder
         }
 
+        // 设定 2.0：把「至当前章」的变更和关系渲染进条目文本；replace 用最近一条替换基础描述
+        val notesById = allNotes.associateBy { it.id }
+        val relationLines = HashMap<String, MutableList<String>>()
+        allRelations.forEach { relation ->
+            val from = notesById[relation.fromId] ?: return@forEach
+            val to = notesById[relation.toId] ?: return@forEach
+            val label = relation.label.ifBlank { "关联" }
+            relationLines.getOrPut(from.id) { mutableListOf() }.add(label + "：" + to.title)
+            relationLines.getOrPut(to.id) { mutableListOf() }.add(label + "：" + from.title)
+        }
+        val changesByNote = allChanges.groupBy { it.noteId }
+        val renderedNotes = HashMap<String, String>()
+        fun renderedOf(note: NoteEntity): String = renderedNotes.getOrPut(note.id) {
+            val items = changesByNote[note.id].orEmpty().filter {
+                (orderOfChapter[it.chapterId] ?: Int.MAX_VALUE) <= currentOrder
+            }
+            val replace = items.filter { it.mode == "replace" }
+                .maxWithOrNull(compareBy({ orderOfChapter[it.chapterId] ?: 0 }, { it.createdAtMs }))
+            val adds = items.filter { it.mode != "replace" }
+                .sortedBy { orderOfChapter[it.chapterId] ?: 0 }
+            // 字段级 AI 开关：被隐藏的字段在注入时丢掉（正文/备份不受影响）
+            val hiddenFields = NoteFields.parseHidden(note.fieldHidden)
+            val baseContent = NoteFields.render(replace?.text ?: note.content, hiddenFields)
+            buildString {
+                val aliases = MentionIndex.names(note).drop(1)
+                val aliasText = if (aliases.isEmpty()) "" else "（别名：" + aliases.joinToString("、") + "）"
+                append("- [").append(NoteKind.label(note.kind)).append("] ")
+                    .append(note.title).append(aliasText).append("：").append(baseContent)
+                adds.forEach { change ->
+                    val order = orderOfChapter[change.chapterId] ?: 0
+                    append("\n  · 第 ").append(order + 1).append(" 章起：").append(change.text)
+                }
+                relationLines[note.id]?.take(6)?.forEach { append("\n  · ").append(it) }
+            }
+        }
+
         // 前一章结尾 500 字：既进上下文，也用来判断设定命中。
         val currentIndex = chapterList.indexOfFirst { it.id == chapterId }
         val prevChapter = if (currentIndex > 0) chapterList[currentIndex - 1] else null
@@ -148,10 +191,31 @@ class AiContextBuilder(
             }.getOrNull()?.takeLast(500).orEmpty()
         }.orEmpty()
 
+        // 文风参考：只对「写正文」的动作生效；样本按章确定性选取，保证同章多次调用不打断前缀缓存
+        val wantsStyle = options.styleReference &&
+            (action.id == AiActions.CONTINUE || action.id == AiActions.REWRITE || action.id == AiActions.EXPAND)
+        val styleParagraphs = if (wantsStyle) {
+            (1..2).mapNotNull { offset -> chapterList.getOrNull(currentIndex - offset) }
+                .flatMap { chapter ->
+                    runCatching { chapters.readBlocksForContext(chapter.id) }
+                        .getOrNull().orEmpty().map { it.text }
+                }
+        } else {
+            emptyList()
+        }
+        val styleSamples = if (wantsStyle) StyleSampler.pick(styleParagraphs) else emptyList()
+        // 实测（ai-eval/结果_文风参考_20261129.md）：样本 <300 字（1 段）时模型几乎不受影响，反而多烧 token
+        val styleText = if (styleSamples.size >= 2 && styleSamples.joinToString("").length >= 300) {
+            styleSamples.joinToString("\n")
+        } else {
+            ""
+        }
+
         // 设定类：当前作品的全部人物/设定，强制注入。
         val settingNotes = if (withNotes) {
             allNotes.filter {
                 it.workId == workId && NoteKind.setting.contains(it.kind) &&
+                    it.injection != "never" &&
                     admits(it) && activeInThisChapter(it)
             }.let { list ->
                 // 自动模式按 AI/本地的挑选顺序装；其它模式交给 SettingInjector 按命中重排（稳定序）。
@@ -169,7 +233,8 @@ class AiContextBuilder(
             settingNotes,
             scanText,
             settingCap,
-            preserveOrder = options.noteMode == NoteContextMode.Auto
+            preserveOrder = options.noteMode == NoteContextMode.Auto,
+            rendered = settingNotes.associate { note -> note.id to renderedOf(note) }
         )
         val settingText = injection.keptText
         if (injection.omitted.isNotEmpty() && !allowSettingOverflow && withNotes) {
@@ -192,6 +257,7 @@ class AiContextBuilder(
             allNotes.filter {
                 (it.workId == null || it.workId == workId) &&
                     NoteKind.material.contains(it.kind) && it.aiReference &&
+                    it.injection != "never" &&
                     admits(it) && activeInThisChapter(it)
             }.let { list ->
                 if (options.noteMode == NoteContextMode.Auto) {
@@ -204,7 +270,7 @@ class AiContextBuilder(
             emptyList()
         }
         val materialFit = PromptBudget.fitEntries(
-            entries = materialNotes.map { it.id to SettingInjector.render(it) },
+            entries = materialNotes.map { it.id to renderedOf(it) },
             cap = materialCap,
             kind = "素材",
             keepTail = false
@@ -262,7 +328,8 @@ class AiContextBuilder(
         // 空槽回流：设定/大纲/摘要/素材没用满的预算，全部让给正文。
         // 按死比例切（各 35%）会把「大纲只有 3 条」的剩余额度白白扔掉，
         // 而正文恰恰是最该多带的那一块。
-        val usedByOthers = injection.usedTokens + outlineFit.tokens + summaryFit.tokens + materialFit.tokens
+        val styleTokens = TokenEstimator.estimate(styleText)
+        val usedByOthers = injection.usedTokens + outlineFit.tokens + summaryFit.tokens + materialFit.tokens + styleTokens
         // 正文槽不能超过剩余预算（旧实现下限是 35%，五槽相加可能超过总预算，预览里「已用 > 预算」）
         val chapterCap = (budget - usedByOthers).coerceIn((budget * 0.15).toInt(), budget)
         val chapterFit = when {
@@ -302,11 +369,22 @@ class AiContextBuilder(
         } else if (options.bodyRange.radius != null && action.id != AiActions.CHECK) {
             notes.add("正文" + options.bodyRange.shortLabel)
         }
-        if (options.noteMode == NoteContextMode.Auto) {
-            notes.add("设定 " + injection.kept.size + " 条（自动挑选）")
+        if (styleSamples.isNotEmpty()) {
+            notes.add("文风参考 " + styleSamples.size + " 段 " + styleText.length + " 字")
         }
-        if (injection.omitted.isNotEmpty()) {
-            notes.add("设定 " + injection.kept.size + "/" + settingNotes.size + " 条（省 " + injection.omitted.size + "）")
+        // 淘汰原因分级（1.2）：不只说「省了几条」，还要说清为什么——命中/常驻/超预算分开列。
+        // 用户看到「命中 3 · 常驻 1 · 超预算省略 2」才知道是该精简设定，还是该调预算。
+        if (settingNotes.isNotEmpty()) run {
+            val alwaysCount = injection.kept.count { it.pinned }
+            notes.add(
+                buildString {
+                    append("设定 ").append(injection.kept.size).append('/').append(settingNotes.size).append(" 条")
+                    append("（命中 ").append(injection.hitCount)
+                    if (alwaysCount > 0) append(" · 常驻 ").append(alwaysCount)
+                    if (injection.omitted.isNotEmpty()) append(" · 超预算省略 ").append(injection.omitted.size)
+                    append("）")
+                }
+            )
         }
         if (injection.overflowed) {
             notes.add("设定超预算")
@@ -352,6 +430,10 @@ class AiContextBuilder(
                 appendLine("【选中文字】")
                 appendLine(selection.text)
             }
+            if (styleText.isNotBlank()) {
+                appendLine("【文风参考（作者已写的正文，只学语气/句式/标点节奏，不要照抄情节）】")
+                appendLine(styleText)
+            }
             // 「按大纲推进」：把边界写成硬约束（片段来自 AI_NovelGenerator 的 chapter plan 提示词）
             if (options.followOutline && outlineText.isNotBlank() &&
                 (action.id == AiActions.CONTINUE || action.id == AiActions.EXPAND)
@@ -366,11 +448,6 @@ class AiContextBuilder(
                 instructionOverride?.takeIf { it.isNotBlank() }
                     ?: actionInstruction(action, selection, options.lengthChars)
             )
-            if (options.postHistory.isNotBlank()) {
-                appendLine()
-                appendLine()
-                append(options.postHistory.trim())
-            }
         }
 
         val settingChars = settingText.length
@@ -418,7 +495,6 @@ class AiContextBuilder(
         return PreparedContext(
             actionId = action.id,
             system = buildList {
-                if (options.customPrompt.isNotBlank()) add(options.customPrompt.trim())
                 if (options.privateUseNote) add(AiActions.PRIVATE_USE_NOTE)
                 add(AiActions.systemPrompt(action))
             }.joinToString("\n"),
@@ -431,7 +507,7 @@ class AiContextBuilder(
                 budget = budget,
                 // 前一章尾已经算进正文/摘要的上下文里，不再单独计入 used（否则「已用 > 预算」）
                 used = injection.usedTokens + chapterFit.tokens + outlineFit.tokens +
-                    summaryFit.tokens + materialFit.tokens,
+                    summaryFit.tokens + materialFit.tokens + styleTokens,
                 lengthChars = options.lengthChars,
                 sources = sources
             )
@@ -475,6 +551,15 @@ class AiContextBuilder(
             }
     }
 
+    /**
+     * 写法约束（交付规则，不是人设/题材限制）。
+     * 4.1-flash 实测：同一章平均句长 41.2→25.1、对白 13%→28%、比喻 4.05→2.49/千字。
+     */
+    private val writingRules = "写法要求：句长要有波动（允许 3–5 字短句，也要有 25 字以上长句，不要连续 3 句同一结构）；" +
+        "比喻每 300 字最多 1 个，不要连用「像/似/仿佛/宛如」；不写总结句、不替读者下结论；" +
+        "情绪用动作和细节演出来，不直接说「他很愤怒/她很悲伤」；少用非常/极其/瞬间/猛地；" +
+        "动作与对白推进为主，心理与说明不超过三成；环境描写要推进剧情或映人物心理。"
+
     /** 段落标记名，和正文里的 [[bN]] 对齐。 */
     private fun markerOf(index: Int): String = "b" + index
 
@@ -484,21 +569,32 @@ class AiContextBuilder(
         lengthChars: Int
     ): String = when (action.id) {
         AiActions.CONTINUE ->
-            "从【续写位置】接着写约 " + lengthChars + " 字。只输出续写出来的正文：" +
-                "不要任何段落标记、编号、标题、前后缀，不要重复已有句子，不要解释或总结。"
+            // 4.1 实测：只说「约 600 字」会写到 700+；给出上界并写死「到上界必须收尾」才收得住
+            "从【续写位置】接着写约 " + lengthChars + " 字，篇幅 " + lengthChars + "–" +
+                (lengthChars + maxOf(30, lengthChars / 12)) + " 字；写到上界必须收尾。" +
+                "只输出续写出来的正文：不要任何段落标记、编号、标题、前后缀，不要重复已有句子，不要解释或总结。" +
+                writingRules
         AiActions.REWRITE ->
             "改写【选中文字】这一段，保持情节和信息不变，长度接近原文。" +
-                "只输出改写后的正文，不要任何标记、编号、标题或说明。"
+                "只输出改写后的正文，不要任何标记、编号、标题或说明。" + writingRules
         AiActions.EXPAND ->
-            "把【选中文字】扩写到约 " + lengthChars + " 字：补细节、动作、感官、心理，" +
+            "把【选中文字】扩写到约 " + lengthChars + " 字（篇幅 " + lengthChars + "–" +
+                (lengthChars + maxOf(30, lengthChars / 10)) + " 字，到上界必须收尾）：补细节、动作、感官、心理，" +
                 "不要新增情节事件，不要改变人物关系和走向。" +
-                "只输出扩写后的正文，不要任何标记、编号、标题或说明。"
+                "只输出扩写后的正文，不要任何标记、编号、标题或说明。" + writingRules
         AiActions.SUMMARY ->
             "用 100–200 字总结【当前章】：谁做了什么、结果如何、结尾留下什么钩子。" +
                 "只输出摘要正文，不要标题、不要评价。"
         AiActions.CHECK ->
-            "检查【当前章】，输出严格 JSON（不要代码围栏）：" +
-                "{\"issues\":[{\"blockId\":\"段落 id\",\"excerpt\":\"原文片段\",\"severity\":\"low|medium|high\",\"message\":\"问题说明\"}]}。" +
+            "检查【当前章】。正文每段以 [[bN]] 开头，N 就是段号。" +
+                "只报确定的问题：前后矛盾、人物或设定冲突、时间线错位、错别字、标点错误、同一个词反复；" +
+                "文风口味与尺度不报，拿不准的不报，最多 8 条。" +
+                "输出严格 JSON（不要代码围栏，JSON 前后不要写任何话）：" +
+                "{\"issues\":[{\"blockId\":\"bN\",\"excerpt\":\"出问题的那几句：从正文逐字复制 5–30 字，不要改标点，不要带 [[ ]] 标记\"," +
+                "\"category\":\"矛盾|设定|时间线|错别字|标点|重复|其他\",\"severity\":\"high|medium|low\"," +
+                "\"message\":\"一句话说清问题和依据（例如：与 b3 的动作冲突）\"," +
+                "\"suggestion\":\"能直接替换时给出替换后的文字，否则填空字符串\"," +
+                "\"advice\":\"没法直接替换时用一句话说清怎么改（例如：把伞收起来，或删掉这句）\"}]}。" +
                 "没有问题输出 {\"issues\":[]}。"
         else -> ""
     }
@@ -507,7 +603,8 @@ class AiContextBuilder(
     private fun checkIndices(blocks: List<Block>, anchorIndex: Int?): List<Int> {
         val total = blocks.sumOf { it.text.length }
         if (total <= 15000) return blocks.indices.toList()
-        val anchor = anchorIndex ?: 0
+        // 没光标时以前只查前 3 段，结果条却按整章展示；改成整章（预算会再裁，预览里会写明省略）
+        val anchor = anchorIndex ?: return blocks.indices.toList()
         return ((anchor - 2).coerceAtLeast(0)..(anchor + 2).coerceAtMost(blocks.lastIndex)).toList()
     }
 

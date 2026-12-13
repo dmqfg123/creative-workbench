@@ -101,7 +101,10 @@ class TextStructurer(private val client: AiClient) {
         apiKey: String,
         onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> }
     ): StructureOutcome {
-        val allChapters = ChapterSplitter.split(text)
+        // 分章是逐行正则，几百万字的稿子放主线程会卡到 ANR：CPU 活交给 Default
+        val allChapters = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            ChapterSplitter.split(text)
+        }
         if (allChapters.isEmpty()) return StructureOutcome(emptyList(), 0, error = "没有可识别的文本")
         val truncated = allChapters.size > ChapterSplitter.MAX_CHAPTERS
         val chapters = allChapters.take(ChapterSplitter.MAX_CHAPTERS)

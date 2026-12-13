@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -174,7 +176,69 @@ fun DirectoryScreen(
         )
     }
 
-    val filtered = chapters.filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }
+    val volumes by viewModel.volumes.collectAsStateWithLifecycle()
+    var volumeFilter by remember { mutableStateOf<String?>(null) }
+    var addingVolume by remember { mutableStateOf(false) }
+    var managingVolume by remember { mutableStateOf<com.creativeworkbench.writer.core.data.VolumeEntity?>(null) }
+    val filtered = chapters.filter { chapter ->
+        (volumeFilter == null || chapter.volumeId == volumeFilter) &&
+            (query.isBlank() || chapter.title.contains(query.trim(), ignoreCase = true))
+    }
+
+    if (addingVolume) {
+        var draft by remember { mutableStateOf("新卷") }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { addingVolume = false },
+            title = { Text("新建卷") },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    label = { Text("卷名") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val name = draft.trim()
+                    addingVolume = false
+                    if (name.isNotEmpty()) viewModel.addVolume(name)
+                }) { Text("创建") }
+            },
+            dismissButton = { TextButton(onClick = { addingVolume = false }) { Text("取消") } }
+        )
+    }
+
+    managingVolume?.let { volume ->
+        var draft by remember(volume.id) { mutableStateOf(volume.title) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { managingVolume = null },
+            title = { Text("管理这个卷") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        singleLine = true,
+                        label = { Text("卷名") }
+                    )
+                    TextButton(onClick = {
+                        viewModel.deleteVolume(volume.id)
+                        if (volumeFilter == volume.id) volumeFilter = null
+                        managingVolume = null
+                    }) { Text("删除这个卷（章节回到第一卷）", color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val name = draft.trim()
+                    managingVolume = null
+                    if (name.isNotEmpty()) viewModel.renameVolume(volume.id, name)
+                }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { managingVolume = null }) { Text("取消") } }
+        )
+    }
     val continueChapter = chapters.firstOrNull { it.id == currentChapterId } ?: chapters.lastOrNull()
 
     Scaffold(
@@ -209,6 +273,31 @@ fun DirectoryScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            // 卷：点一下筛选，再点一次管理（改名/删除）；＋新建
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                TextButton(onClick = { volumeFilter = null }) {
+                                    Text(if (volumeFilter == null) "全部 ✓" else "全部", style = MaterialTheme.typography.labelSmall)
+                                }
+                                volumes.forEach { volume ->
+                                    TextButton(onClick = {
+                                        if (volumeFilter == volume.id) managingVolume = volume else volumeFilter = volume.id
+                                    }) {
+                                        Text(
+                                            if (volumeFilter == volume.id) volume.title + " ✓" else volume.title,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                                TextButton(onClick = { addingVolume = true }) {
+                                    Text("＋卷", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                         }
                         IconAction(
                             icon = Icons.Default.List,
