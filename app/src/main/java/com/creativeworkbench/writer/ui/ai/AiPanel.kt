@@ -2,14 +2,17 @@ package com.creativeworkbench.writer.ui.ai
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -42,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.creativeworkbench.writer.ui.common.multiFingerScrollWhileSelecting
 import com.creativeworkbench.writer.core.ai.AiActions
@@ -128,6 +132,8 @@ fun AiPanel(
     }
     var confirmWrite by remember { mutableStateOf(false) }
     var confirmSummary by remember { mutableStateOf(false) }
+    // 上下文/预算默认折叠：先让人看到动作和生成，需要时再展开调参。
+    var showContext by remember { mutableStateOf(false) }
     val action = state.action
 
     ModalBottomSheet(
@@ -181,13 +187,75 @@ fun AiPanel(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            // 来源 chip 带条数：勾了「大纲」但大纲是空的，以前是静默失效（模型收到的就是空），
-            // 现在会直接显示「大纲 0」，用户一眼知道该去建大纲。
+            Spacer(Modifier.height(6.dp))
             val outlineTokens = state.prepared?.preview?.blocks
                 ?.firstOrNull { it.label == "大纲" }?.tokens ?: 0
             val noteCount = contextNotes.count { it.id !in excludedNoteIds }
-            ChipLine("参考来源") {
+            val contextSummary = buildString {
+                append(if (state.includeBody) "正文" else "正文关")
+                append(" · ")
+                append(
+                    when {
+                        !state.includeOutline -> "大纲关"
+                        outlineTokens > 0 -> "大纲"
+                        else -> "大纲空"
+                    }
+                )
+                if (state.styleReference) append(" · 文风")
+                append(" · 设定")
+                if (!state.includeNotes) {
+                    append("关")
+                } else {
+                    append(state.noteMode.label)
+                    if (state.noteMode != NoteContextMode.Off) append(" ").append(noteCount)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("上下文", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    contextSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { showContext = !showContext },
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) { Text(if (showContext) "收起" else "调整") }
+            }
+            // 折叠态也给出「将发送」的概要，完整预算/逐块明细仍在「调整」里。
+            state.prepared?.preview?.summary?.takeIf { it.isNotBlank() }?.let { summary ->
+                Text(
+                    "将发送：" + summary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            // 出错/超预算时自动展开，别把要处理的信息藏在折叠里。
+            LaunchedEffect(state.error, state.overflow) {
+                if (state.error != null || state.overflow != null) showContext = true
+            }
+            AnimatedVisibility(
+                visible = showContext,
+                enter = fadeIn(tween(Motion.Fast)) +
+                    expandVertically(tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)),
+                exit = fadeOut(tween(Motion.Fast)) +
+                    shrinkVertically(tween(Motion.Medium, easing = Motion.EmphasizedAccelerate))
+            ) {
+                Column {
+                    Spacer(Modifier.height(8.dp))
+                    // 来源 chip 带条数：勾了「大纲」但大纲是空的，以前是静默失效（模型收到的就是空），
+                    // 现在会直接显示「大纲 0」，用户一眼知道该去建大纲。
+                    ChipLine("参考来源") {
                 Tag(
                     text = "正文",
                     active = state.includeBody,
@@ -371,6 +439,8 @@ fun AiPanel(
                             )
                         }
                     }
+                }
+            }
                 }
             }
 
@@ -672,7 +742,7 @@ private fun AutoNoteSummary(
         if (!open) {
             if (active.isNotEmpty()) {
                 Text(
-                    active.joinToString("、") { it.note.title },
+                    active.joinToString("、") { it.note.title.ifBlank { "未命名设定" } },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2

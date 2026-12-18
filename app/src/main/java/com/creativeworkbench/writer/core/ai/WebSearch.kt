@@ -56,7 +56,7 @@ class WebSearchClient {
         val client = HttpClientProvider.search
         val request = runCatching { buildRequest(provider, query, apiKey, customUrl, allowCleartext) }
             .getOrElse { error -> return@withContext WebSearchOutcome.Error(error.message ?: "请求构造失败") }
-            ?: return@withContext WebSearchOutcome.Error("这个搜索服务需要先填 API Key（更多 → AI 助手 → 联网搜索）")
+            ?: return@withContext WebSearchOutcome.Error("这个搜索服务需要先填 API Key（设置 → AI 助手 → 联网搜索，书架右上角齿轮进入）")
         runCatching {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()

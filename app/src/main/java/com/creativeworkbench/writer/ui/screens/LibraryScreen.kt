@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.res.painterResource
 import com.creativeworkbench.writer.R
 import kotlinx.coroutines.launch
@@ -174,7 +175,7 @@ fun LibraryScreen(
                     )
                     androidx.compose.material3.IconButton(
                         onClick = { showSort = true },
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             painterResource(R.drawable.ic_sort),
@@ -183,6 +184,12 @@ fun LibraryScreen(
                             modifier = Modifier.size(22.dp)
                         )
                     }
+                    IconAction(
+                        icon = Icons.Default.Settings,
+                        contentDescription = "设置",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        onClick = onOpenSettings
+                    )
                 }
             }
 
@@ -205,16 +212,10 @@ fun LibraryScreen(
                     WbCard(contentPadding = PaddingValues(0.dp)) {
                         EmptyState(
                             title = "还没有作品",
-                            message = "数据只存本机。先建一部作品。",
+                            message = "只存本机。先建一部作品，写下第一句话。",
                             actionLabel = "新建第一部作品",
                             onAction = { showNewWork = true }
                         )
-                        Row(
-                            Modifier.fillMaxWidth().padding(bottom = 20.dp),
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            TextButton(onClick = onOpenSettings) { Text("去设置 AI") }
-                        }
                     }
                 }
             } else {
@@ -260,8 +261,8 @@ fun LibraryScreen(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 24.dp, bottom = 20.dp),
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 icon = { Icon(Icons.Default.Edit, contentDescription = null) },
                 text = { Text("速记", fontWeight = FontWeight.Medium) }
             )

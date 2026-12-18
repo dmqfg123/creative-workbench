@@ -166,7 +166,7 @@ class AiViewModel(
         val config = configStore.config()
         if (!configStore.isConfigured()) {
             // 用 copy：不能把落盘恢复来的面板偏好（模式/勾选/字数/范围）一起复位
-            _state.value = _state.value.copy(action = action, error = "还没配置 AI（更多 → AI 助手）。")
+            _state.value = _state.value.copy(action = action, error = "还没配置 AI（设置 → AI 助手，书架右上角齿轮进入）。")
             return
         }
         _state.value = _state.value.copy(

@@ -219,7 +219,7 @@ class AiChatViewModel(
         val question = text.trim()
         if (question.isEmpty() || _state.value.sending) return
         if (!configStore.isConfigured()) {
-            _state.update { it.copy(error = "还没配置 AI（更多 → AI 助手）。") }
+            _state.update { it.copy(error = "还没配置 AI（设置 → AI 助手，书架右上角齿轮进入）。") }
             return
         }
         val userTurn = ChatTurn(UUID.randomUUID().toString(), "user", question)

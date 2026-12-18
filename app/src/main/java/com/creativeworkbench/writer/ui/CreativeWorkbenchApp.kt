@@ -4,16 +4,12 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -65,7 +61,7 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
     val scope = rememberCoroutineScope()
     // 根 Tab 上连按返回：先提示，2 秒内再按才退出（避免手滑直接退出 App）
     var lastBackAt by remember { mutableLongStateOf(0L) }
-    val rootRoutes = remember { setOf("library", "notes", "chat", "more") }
+    val rootRoutes = remember { setOf("library", "notes", "chat") }
     BackHandler(enabled = route in rootRoutes) {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastBackAt <= 2000L) {
@@ -83,7 +79,7 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                 route == null -> "启动中"
                 route == "library" -> "书架"
                 route == "notes" -> "笔记列表"
-                route == "more" -> "更多"
+                route == "more" -> "设置"
                 route?.startsWith("note/") == true -> "笔记详情"
                 route?.startsWith("directory/") == true -> "作品目录"
                 route?.startsWith("editor/") == true -> "编辑器"
@@ -114,7 +110,7 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
-                if (route == "library" || route == "notes" || route == "more" || route == "chat") {
+                if (route == "library" || route == "notes" || route == "chat") {
                     BottomBar(
                         navController = navController,
                         route = route
@@ -126,22 +122,10 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                 navController = navController,
                 startDestination = "library",
                 modifier = Modifier.padding(padding),
-                // 同级页面之间（书架/笔记/更多）用淡入+微缩放，不假装有前后层级
-                enterTransition = {
-                    fadeIn(tween(Motion.Medium, easing = Motion.Standard)) +
-                        scaleIn(
-                            initialScale = 0.985f,
-                            animationSpec = tween(Motion.Medium, easing = Motion.Standard)
-                        )
-                },
-                exitTransition = {
-                    fadeOut(tween(Motion.Fast)) +
-                        scaleOut(targetScale = 0.99f, animationSpec = tween(Motion.Fast))
-                },
-                popEnterTransition = {
-                    fadeIn(tween(Motion.Medium)) +
-                        scaleIn(initialScale = 0.99f, animationSpec = tween(Motion.Medium))
-                },
+                // 同级 Tab 用 fade-through：旧页先淡出、新页稍后淡入，不再整页缩放。
+                enterTransition = { fadeIn(tween(Motion.Medium, delayMillis = 60)) },
+                exitTransition = { fadeOut(tween(Motion.Fast)) },
+                popEnterTransition = { fadeIn(tween(Motion.Medium, delayMillis = 60)) },
                 popExitTransition = { fadeOut(tween(Motion.Fast)) }
             ) {
                 composable("library") {
@@ -163,7 +147,7 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                             navController.navigateSingleTop("notes")
                         },
                         onOpenLibrary = { navController.navigateSingleTop("library") },
-                        onOpenSettings = { navController.navigateSingleTop("more") },
+                        onOpenSettings = { navController.navigate("more") { launchSingleTop = true } },
                         onSortChange = viewModel::setLibrarySort
                     )
                 }
@@ -222,9 +206,10 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                     MoreScreen(
                         viewModel = viewModel,
                         settings = settings,
-                        onOpenAi = { navController.navigate("more/ai") },
-                        onOpenAiHistory = { navController.navigate("more/ai-history") },
-                        onOpenData = { navController.navigate("more/data") }
+                        onOpenAi = { navController.navigate("more/ai") { launchSingleTop = true } },
+                        onOpenAiHistory = { navController.navigate("more/ai-history") { launchSingleTop = true } },
+                        onOpenData = { navController.navigate("more/data") { launchSingleTop = true } },
+                        onBack = { navController.popBackStack() }
                     )
                 }
                 composable("more/ai") { AiSettingsScreen(onBack = { navController.popBackStack() }) }
@@ -234,24 +219,20 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                     "directory/{workId}",
                     // 进入下一层：从右侧滑入，旧页面轻微左移，符合"推开一层"的直觉
                     enterTransition = {
-                        slideInHorizontally(
-                            animationSpec = tween(Motion.Slow, easing = Motion.EmphasizedDecelerate)
-                        ) { full -> full } + fadeIn(tween(200))
+                        slideInHorizontally(tween(Motion.Slow, easing = Motion.EmphasizedDecelerate)) { it / 5 } +
+                            fadeIn(tween(Motion.Medium))
                     },
                     exitTransition = {
-                        slideOutHorizontally(
-                            animationSpec = tween(Motion.Medium, easing = Motion.EmphasizedAccelerate)
-                        ) { full -> -full / 4 } + fadeOut(tween(200))
+                        slideOutHorizontally(tween(Motion.Medium, easing = Motion.EmphasizedAccelerate)) { -it / 10 } +
+                            fadeOut(tween(Motion.Fast))
                     },
                     popEnterTransition = {
-                        slideInHorizontally(
-                            animationSpec = tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)
-                        ) { full -> -full / 4 } + fadeIn(tween(200))
+                        slideInHorizontally(tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)) { -it / 10 } +
+                            fadeIn(tween(Motion.Medium))
                     },
                     popExitTransition = {
-                        slideOutHorizontally(
-                            animationSpec = tween(Motion.Slow, easing = Motion.EmphasizedAccelerate)
-                        ) { full -> full } + fadeOut(tween(200))
+                        slideOutHorizontally(tween(Motion.Slow, easing = Motion.EmphasizedAccelerate)) { it / 5 } +
+                            fadeOut(tween(Motion.Fast))
                     }
                 ) { entry ->
                     val workId = entry.arguments?.getString("workId").orEmpty()
@@ -271,24 +252,20 @@ fun CreativeWorkbenchApp(viewModel: AppViewModel) {
                 composable(
                     "editor/{workId}/{chapterId}",
                     enterTransition = {
-                        slideInHorizontally(
-                            animationSpec = tween(Motion.Slow, easing = Motion.EmphasizedDecelerate)
-                        ) { full -> full } + fadeIn(tween(200))
+                        slideInHorizontally(tween(Motion.Slow, easing = Motion.EmphasizedDecelerate)) { it / 5 } +
+                            fadeIn(tween(Motion.Medium))
                     },
                     exitTransition = {
-                        slideOutHorizontally(
-                            animationSpec = tween(Motion.Medium, easing = Motion.EmphasizedAccelerate)
-                        ) { full -> -full / 4 } + fadeOut(tween(200))
+                        slideOutHorizontally(tween(Motion.Medium, easing = Motion.EmphasizedAccelerate)) { -it / 10 } +
+                            fadeOut(tween(Motion.Fast))
                     },
                     popEnterTransition = {
-                        slideInHorizontally(
-                            animationSpec = tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)
-                        ) { full -> -full / 4 } + fadeIn(tween(200))
+                        slideInHorizontally(tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)) { -it / 10 } +
+                            fadeIn(tween(Motion.Medium))
                     },
                     popExitTransition = {
-                        slideOutHorizontally(
-                            animationSpec = tween(Motion.Slow, easing = Motion.EmphasizedAccelerate)
-                        ) { full -> full } + fadeOut(tween(200))
+                        slideOutHorizontally(tween(Motion.Slow, easing = Motion.EmphasizedAccelerate)) { it / 5 } +
+                            fadeOut(tween(Motion.Fast))
                     }
                 ) { entry ->
                     val workId = entry.arguments?.getString("workId").orEmpty()
@@ -340,7 +317,12 @@ private fun BottomBar(navController: NavHostController, route: String?) {
         NavigationBarItem(
             selected = route == "notes",
             onClick = { navController.navigateSingleTop("notes") },
-            icon = { Icon(Icons.Default.Edit, contentDescription = null) },
+            icon = {
+                Icon(
+                    androidx.compose.ui.res.painterResource(com.creativeworkbench.writer.R.drawable.ic_notes),
+                    contentDescription = null
+                )
+            },
             label = { Text("笔记") }
         )
         NavigationBarItem(
@@ -353,12 +335,6 @@ private fun BottomBar(navController: NavHostController, route: String?) {
                 )
             },
             label = { Text("AI") }
-        )
-        NavigationBarItem(
-            selected = route == "more",
-            onClick = { navController.navigateSingleTop("more") },
-            icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-            label = { Text("更多") }
         )
     }
 }

@@ -459,11 +459,11 @@ class EditorViewModel(
         return out
     }
 
-    /** 一键排版：只动空白与标点，作为一次可撤销操作。 */
-    fun applyTypeset(options: Typesetter.Options = Typesetter.Options()) {
+    /** 一键排版：只动空白与标点，作为一次可撤销操作。返回是否发生了改动。 */
+    fun applyTypeset(options: Typesetter.Options = Typesetter.Options()): Boolean {
         val before = bodyText()
         val after = Typesetter.format(before, options)
-        if (after == before) return
+        if (after == before) return false
         pushUndo(before, _state.value.cursorOffset)
         val blocks = reblock(after, _state.value.blocks)
         recomputeCounts(blocks)
@@ -476,6 +476,7 @@ class EditorViewModel(
                 undoAvailable = textUndo.isNotEmpty()
             )
         }
+        return true
     }
 
     fun onCaretMoved(offset: Int) {

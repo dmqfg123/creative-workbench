@@ -1,6 +1,5 @@
 package com.creativeworkbench.writer.ui.components
 
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -11,8 +10,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 
 /**
- * 卡片按下的轻微缩放（0.975 左右）。
+ * 卡片按下的轻微缩放（0.98 左右）。
  * 只动 graphicsLayer，不触发重新布局，长列表里也不会掉帧。
+ * 用不回弹的短 spring：按下即到、松开即回，不做「果冻」。
  */
 @Composable
 fun Modifier.pressScale(
@@ -23,8 +23,8 @@ fun Modifier.pressScale(
     val scale by animateFloatAsState(
         targetValue = if (pressed) pressedScale else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = 1f,
+            stiffness = 900f
         ),
         label = "pressScale"
     )

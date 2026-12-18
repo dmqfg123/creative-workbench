@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
@@ -75,15 +76,29 @@ import com.creativeworkbench.writer.ui.theme.Motion
 fun PageHeader(
     title: String,
     subtitle: String? = null,
+    onBack: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 24.dp, end = 12.dp, top = 14.dp, bottom = 6.dp)
+            .padding(start = if (onBack != null) 8.dp else 24.dp, end = 12.dp, top = 14.dp, bottom = 6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(title, style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
+            if (onBack != null) {
+                IconAction(
+                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回",
+                    onClick = onBack
+                )
+            }
+            Text(
+                title,
+                style = MaterialTheme.typography.displaySmall,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = if (onBack != null) 4.dp else 0.dp)
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp), content = actions)
         }
         if (!subtitle.isNullOrBlank()) {
@@ -105,7 +120,7 @@ fun IconAction(
     enabled: Boolean = true,
     tint: Color = MaterialTheme.colorScheme.onSurface
 ) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp)) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
         Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(22.dp))
     }
 }

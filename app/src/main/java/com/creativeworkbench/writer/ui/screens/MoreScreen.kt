@@ -45,7 +45,7 @@ import com.creativeworkbench.writer.ui.design.SectionLabel
 import com.creativeworkbench.writer.ui.design.WbCard
 
 /**
- * 更多：AI、数据、外观。个人工具，不做运营入口。
+ * 设置：写作、外观、AI、数据与关于。个人工具，不做运营入口。
  */
 @Composable
 fun MoreScreen(
@@ -53,37 +53,42 @@ fun MoreScreen(
     settings: AppSettings,
     onOpenAi: () -> Unit,
     onOpenAiHistory: () -> Unit,
-    onOpenData: () -> Unit
+    onOpenData: () -> Unit,
+    onBack: () -> Unit
 ) {
     Column(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
     ) {
-        PageHeader(title = "更多", subtitle = "设置")
+        PageHeader(
+            title = "设置",
+            subtitle = "写作、外观、AI 与数据",
+            onBack = onBack
+        )
 
         Column(Modifier.padding(horizontal = 24.dp)) {
-            SectionLabel("AI 与内容")
-            NavRow(
-                icon = painterResource(R.drawable.ic_sparkle),
-                title = "AI 助手",
-                desc = "接口、模型、密钥",
-                onClick = onOpenAi
-            )
-            Spacer(Modifier.height(8.dp))
-            NavRow(
-                icon = Icons.Default.List,
-                title = "调用历史",
-                desc = "最近 200 条",
-                onClick = onOpenAiHistory
-            )
-            Spacer(Modifier.height(8.dp))
-            NavRow(
-                icon = Icons.Default.List,
-                title = "数据与备份",
-                desc = "导出 / 导入 / 清空",
-                onClick = onOpenData
-            )
+            SectionLabel("写作")
+            WbCard(contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
+                val app = LocalContext.current.applicationContext as WorkbenchApp
+                EditorPrefToggle(
+                    title = "打字机模式",
+                    desc = "光标行保持在屏幕 40% 高度（默认关）",
+                    checked = settings.aiPrefs["typewriter"] == "true"
+                ) { on -> app.container.settings.rememberAiPref("typewriter", on.toString()) }
+                Spacer(Modifier.height(12.dp))
+                EditorPrefToggle(
+                    title = "打开章节先预览",
+                    desc = "先看一遍，点一下正文才开始编辑（默认关）",
+                    checked = settings.aiPrefs["preview_mode"] == "true"
+                ) { on -> app.container.settings.rememberAiPref("preview_mode", on.toString()) }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "只作用于正文。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             SectionLabel("外观")
             WbCard(contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
@@ -126,33 +131,30 @@ fun MoreScreen(
                         )
                     }
                 )
-                Spacer(Modifier.height(16.dp))
-                val app = LocalContext.current.applicationContext as WorkbenchApp
-                EditorPrefToggle(
-                    title = "沉浸模式",
-                    desc = "输入时收起顶栏；停 3 秒或点顶部恢复",
-                    checked = settings.aiPrefs["immersive"] != "false"
-                ) { on -> app.container.settings.rememberAiPref("immersive", on.toString()) }
-                Spacer(Modifier.height(10.dp))
-                EditorPrefToggle(
-                    title = "打字机模式",
-                    desc = "光标行保持在屏幕 40% 高度（默认关）",
-                    checked = settings.aiPrefs["typewriter"] == "true"
-                ) { on -> app.container.settings.rememberAiPref("typewriter", on.toString()) }
-                Spacer(Modifier.height(10.dp))
-                EditorPrefToggle(
-                    title = "打开章节先预览",
-                    desc = "防止误触；点一下正文才开始编辑",
-                    checked = settings.aiPrefs["preview_mode"] == "true"
-                ) { on -> app.container.settings.rememberAiPref("preview_mode", on.toString()) }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "只作用于正文。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
             }
+
+            SectionLabel("AI")
+            NavRow(
+                icon = painterResource(R.drawable.ic_sparkle),
+                title = "AI 助手",
+                desc = "接口、模型、密钥",
+                onClick = onOpenAi
+            )
+            Spacer(Modifier.height(8.dp))
+            NavRow(
+                icon = Icons.Default.List,
+                title = "调用历史",
+                desc = "最近 200 条",
+                onClick = onOpenAiHistory
+            )
+
+            SectionLabel("数据")
+            NavRow(
+                icon = Icons.Default.List,
+                title = "数据与备份",
+                desc = "导出 / 导入 / 清空",
+                onClick = onOpenData
+            )
 
             SectionLabel("关于")
             WbCard(contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {

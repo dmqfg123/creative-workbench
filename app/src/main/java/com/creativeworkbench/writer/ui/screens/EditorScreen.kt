@@ -118,6 +118,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -201,20 +202,12 @@ fun EditorScreen(
     var aiOpen by remember { mutableStateOf(false) }
     var pendingSelection by remember { mutableStateOf<SelectionInfo?>(null) }
     val composedAtMs = remember { android.os.SystemClock.elapsedRealtime() }
-    // 1.4.0 手感项（都存在 settings.aiPrefs 里，不新增表）
-    val immersive = app.container.settings.aiPref("immersive", "true").toBoolean()
+    // 手感项（存在 settings.aiPrefs 里，不新增表）
     val typewriter = app.container.settings.aiPref("typewriter", "false").toBoolean()
     val previewMode = app.container.settings.aiPref("preview_mode", "false").toBoolean()
     var editing by remember { mutableStateOf(!previewMode) }
-    var typing by remember { mutableStateOf(false) }
     val imeVisible = androidx.compose.foundation.layout.WindowInsets.ime
         .getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
-    val hideHeader = immersive && typing && imeVisible && !aiOpen
-    LaunchedEffect(state.blocks) {
-        typing = true
-        kotlinx.coroutines.delay(3000)
-        typing = false
-    }
     // 快捷输入栏：词条存 prefs JSON，最多 30 条
     var snippets by remember {
         mutableStateOf(SnippetStore.parse(app.container.settings.aiPref("snippets", "[]")))
@@ -225,9 +218,6 @@ fun EditorScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val bottomMarginPx = with(density) { 12.dp.roundToPx() }
     var notesOpen by remember { mutableStateOf(false) }
-    // 删段落后的撤销条：内联在工具条上方，不再用 Snackbar（会压在键盘/工具条上）
-    var undoBarVisible by remember { mutableStateOf(false) }
-    var undoBarText by remember { mutableStateOf("") }
     var chapterSheetOpen by remember { mutableStateOf(false) }
     var historyOpen by remember { mutableStateOf(false) }
     var checkSheetOpen by remember { mutableStateOf(false) }
@@ -359,14 +349,6 @@ fun EditorScreen(
         bodyController.scrollCaretIntoView()
         viewModel.clearPendingCaret()
     }
-    // 撤销条 4 秒后自己消失（不阻塞任何操作）
-    LaunchedEffect(undoBarVisible) {
-        if (undoBarVisible) {
-            delay(4000)
-            undoBarVisible = false
-        }
-    }
-
     BackHandler {
         keyboard?.hide()
         // 返回这一刻视图还在，可以把最后 300ms 内的滚动补进缓存
@@ -408,36 +390,25 @@ fun EditorScreen(
                     viewModel.flushAndBack(onBack)
                 }
             )
+            // 顶栏只留作品名；章节标题在正文头部，点它换章（两处都能开同一张弹层）。
             Column(
                 Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable {
                         keyboard?.hide()
                         chapterSheetOpen = true
                     }
-                    .padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = 4.dp)
+                    .padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                verticalArrangement = Arrangement.Center
             ) {
                 Text(
                     state.workTitle.ifBlank { "作品" },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        state.chapterTitle.ifBlank { "未命名章节" },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                    Icon(
-                        Icons.Default.KeyboardArrowDown,
-                        contentDescription = "换章",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
             }
             IconButton(
                 onClick = {
@@ -451,7 +422,7 @@ fun EditorScreen(
                         null
                     )
                 },
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     painterResource(R.drawable.ic_sparkle),
@@ -460,7 +431,7 @@ fun EditorScreen(
                     modifier = Modifier.size(22.dp)
                 )
             }
-            IconButton(onClick = { notesOpen = true }, modifier = Modifier.size(44.dp)) {
+            IconButton(onClick = { notesOpen = true }, modifier = Modifier.size(48.dp)) {
                 Icon(
                     painterResource(R.drawable.ic_notes),
                     contentDescription = "笔记抽屉",
@@ -487,9 +458,8 @@ fun EditorScreen(
             return@Column
         }
 
-        Column(Modifier.fillMaxSize().imePadding()) {
+        Column(Modifier.weight(1f).fillMaxWidth().imePadding()) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp)) {
-                if (!hideHeader) {
                 EditorHeader(
                     chapterTitle = state.chapterTitle,
                     wordCount = state.wordCount,
@@ -511,11 +481,14 @@ fun EditorScreen(
                         state.caretBlockChars > 2000 -> "本段较长，建议按情节分段"
                         else -> null
                     },
+                    onOpenChapterSheet = {
+                        keyboard?.hide()
+                        chapterSheetOpen = true
+                    },
                     onStartWriting = { bodyController.focusAndShowKeyboard() },
                     onRetrySave = { viewModel.retrySave() },
                     onExportBackup = { backupExport.launch("雨刮模拟器-紧急备份.json.gz") }
                 )
-                }
                 // 正文：一整章一个 EditText（见 BodyEditor 的注释：为什么不能一段一个）
                 Box(Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp, bottom = 4.dp)) {
                     BodyEditor(
@@ -582,111 +555,37 @@ fun EditorScreen(
                 }
             }
 
-            AnimatedVisibility(
-                visible = true,
-                enter = slideInVertically(
-                    animationSpec = tween(Motion.Medium, easing = Motion.EmphasizedDecelerate)
-                ) { full -> full } + fadeIn(tween(Motion.Fast)),
-                exit = slideOutVertically(
-                    animationSpec = tween(Motion.Fast, easing = Motion.EmphasizedAccelerate)
-                ) { full -> full } + fadeOut(tween(Motion.Fast))
-            ) {
-                Column {
-                    // 提示条放在底栏内部：既不会被键盘挡住，也不会压在正文上（Snackbar 自己是独立窗口，
-                    // 放在外层 Box 里时它只按窗口底部对齐，键盘一弹就钻到键盘后面）。
-                    SnackbarHost(hostState = snackbar, modifier = Modifier.fillMaxWidth())
-                    // 正在编辑哪一段，说清楚：之前点段落没有任何选中反馈，
-                    // 用户不知道「上移/删除」作用在哪一段，只能靠猜。
-                    val activeIndex = state.caretBlockIndex
-                    if (state.blocks.isNotEmpty()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 18.dp, top = 2.dp, bottom = 2.dp)
-                        ) {
-                            Text(
-                                buildString {
-                                    append("第 ")
-                                    append((activeIndex + 1).coerceAtMost(state.blocks.size))
-                                    append(" / ")
-                                    append(state.blocks.size)
-                                    append(" 段 · ")
-                                    append(state.caretBlockChars)
-                                    append(" 字")
-                                    if (state.selectionChars > 0) {
-                                        append(" · 已选 ")
-                                        append(state.selectionChars)
-                                        append(" 字")
-                                    }
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = { viewModel.applyTypeset() },
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)
-                            ) {
-                                Text("排版", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                    // 删除段落的撤销条：内联在工具条上方，不弹窗、不盖字、不被键盘挡。
-                    androidx.compose.animation.AnimatedVisibility(visible = undoBarVisible) {
-                        UndoBar(
-                            text = undoBarText,
-                            onUndo = {
-                                undoBarVisible = false
-                                viewModel.undo()
-                            },
-                            onDismiss = { undoBarVisible = false }
-                        )
-                    }
-                    androidx.compose.animation.AnimatedVisibility(visible = state.checkReportAtMs > 0L) {
-                        val pending = state.checkIssues.count { it.status == IssueStatus.Open }
-                        CheckResultsBar(
-                            text = when {
-                                state.checkIssues.isEmpty() -> "检查过 · 没发现问题"
-                                pending == 0 -> "检查 · 全部处理完（" + state.checkIssues.size + " 条）"
-                                else -> "检查 · 待处理 " + pending + " 条"
-                            },
-                            highlight = pending > 0,
-                            onClick = { checkSheetOpen = true }
-                        )
-                    }
-                    EditorToolbar(
-                        undoAvailable = state.undoAvailable,
-                        redoAvailable = state.redoAvailable,
-                        hasActiveBlock = state.blocks.isNotEmpty(),
-                        canMoveUp = state.caretBlockIndex > 0,
-                        canMoveDown = state.caretBlockIndex < state.blocks.lastIndex,
-                        onUndo = viewModel::undo,
-                        onRedo = viewModel::redo,
-                        onMoveUp = { viewModel.moveParagraphAtCaret(-1) },
-                        onMoveDown = { viewModel.moveParagraphAtCaret(1) },
-                        onAdd = {
-                            viewModel.insertParagraphAtCaret()
-                            bodyController.focusAndShowKeyboard()
+            Column {
+                // 提示条放在底栏内部：既不会被键盘挡住，也不会压在正文上（Snackbar 自己是独立窗口，
+                // 放在外层 Box 里时它只按窗口底部对齐，键盘一弹就钻到键盘后面）。
+                SnackbarHost(hostState = snackbar, modifier = Modifier.fillMaxWidth())
+                androidx.compose.animation.AnimatedVisibility(visible = state.checkReportAtMs > 0L) {
+                    val pending = state.checkIssues.count { it.status == IssueStatus.Open }
+                    CheckResultsBar(
+                        text = when {
+                            state.checkIssues.isEmpty() -> "检查过 · 没发现问题"
+                            pending == 0 -> "检查 · 全部处理完（" + state.checkIssues.size + " 条）"
+                            else -> "检查 · 待处理 " + pending + " 条"
                         },
-                        onDelete = {
-                            val hadText = state.caretBlockChars > 0
-                            viewModel.deleteParagraphAtCaret()
-                            if (hadText) {
-                                undoBarText = "已删除这一段"
-                                undoBarVisible = true
-                            }
-                        }
+                        highlight = pending > 0,
+                        onClick = { checkSheetOpen = true }
                     )
                 }
+                // 单缓冲区之后，「上移/下移/新段/删段」是键盘早就能做的事；
+                // 只留下真正不可替代的撤销/重做，做成一个不占满宽度的小胶囊。
+                EditorToolbar(
+                    undoAvailable = state.undoAvailable,
+                    redoAvailable = state.redoAvailable,
+                    onUndo = viewModel::undo,
+                    onRedo = viewModel::redo
+                )
             }
         }
     }
 
 
 
-    // 换章：这是**唯一**入口（点标题/工具条「章节」）。
+    // 换章：顶栏作品名和正文大标题都能打开这张底部弹层。
     // 0.12 还有「右上角三点」「侧滑侧栏」两条路，三条路互相打架、
     // 右侧滑入又和系统返回手势抢边缘手势，全部砍掉，只留底部弹层。
     if (chapterSheetOpen) {
@@ -725,6 +624,13 @@ fun EditorScreen(
                 keyboard?.hide()
                 viewModel.loadHistory()
                 historyOpen = true
+            },
+            onTypeset = {
+                chapterSheetOpen = false
+                val changed = viewModel.applyTypeset()
+                scope.launch {
+                    snackbar.showSnackbar(if (changed) "已排版，可撤销" else "排版已经是整理好的状态")
+                }
             },
             onCreateNext = {
                 chapterSheetOpen = false
@@ -1044,6 +950,7 @@ private fun EditorHeader(
     onToggleNote: () -> Unit,
     onNoteChange: (String) -> Unit,
     warning: String?,
+    onOpenChapterSheet: () -> Unit,
     onStartWriting: () -> Unit,
     onRetrySave: () -> Unit,
     onExportBackup: () -> Unit
@@ -1060,13 +967,30 @@ private fun EditorHeader(
         else -> "已保存"
     }
     Column(Modifier.padding(bottom = 6.dp)) {
-        Text(
-            chapterTitle.ifBlank { "未命名章节" },
-            style = MaterialTheme.typography.headlineMedium.copy(
-                fontFamily = androidx.compose.ui.text.font.FontFamily.Serif
-            ),
-            color = MaterialTheme.colorScheme.onSurface
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onOpenChapterSheet)
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                chapterTitle.ifBlank { "未命名章节" },
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                Icons.Default.KeyboardArrowDown,
+                contentDescription = "换章",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
+        }
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -1166,105 +1090,44 @@ private fun EditorHeader(
 
 
 /**
- * 删段落的撤销条。0.12 用的是 Snackbar，压在键盘上沿的工具条和正文之间，
- * 既盖字又和工具条重叠；这里改成工具条正上方的一条常驻内联条，4 秒后自己消失。
- */
-@Composable
-private fun UndoBar(
-    text: String,
-    onUndo: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.inverseSurface,
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.inverseOnSurface,
-                modifier = Modifier.weight(1f)
-            )
-            TextButton(onClick = onUndo) {
-                Text("撤销", color = MaterialTheme.colorScheme.inversePrimary)
-            }
-            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
-                Icon(
-                    Icons.Default.Close,
-                    contentDescription = "关闭",
-                    tint = MaterialTheme.colorScheme.inverseOnSurface,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-    }
-}
-
-/**
- * 键盘上方的工具条：六个等宽触控块，贴住输入法上沿。
- *
- * 0.13 的改动：
- * - 删掉「收起」按钮：工具条本来就跟着键盘走，键盘一收它自己就没意义了，
- *   那个按钮唯一的作用是让功能消失，用户完全猜不到它要干什么；
- * - 删掉「换章」「笔记」：换章入口收敛到标题（唯一入口），笔记在顶栏；
- * - 加进「上移 / 下移 / 删除」：段落操作条不再插在正文里把正文往上挤，
- *   段落的增删移和文字操作统一在这一条上，正文区域永远是纯文字。
+ * 编辑器底部的撤销/重做胶囊。
+ * 单缓冲区之后，段落增删移用键盘就够了；这里只保留系统没有显式入口的撤销/重做，
+ * 不占满整行，也不再带重阴影。
  */
 @Composable
 private fun EditorToolbar(
     undoAvailable: Boolean,
     redoAvailable: Boolean,
-    hasActiveBlock: Boolean,
-    canMoveUp: Boolean,
-    canMoveDown: Boolean,
     onUndo: () -> Unit,
-    onRedo: () -> Unit,
-    onMoveUp: () -> Unit,
-    onMoveDown: () -> Unit,
-    onAdd: () -> Unit,
-    onDelete: () -> Unit
+    onRedo: () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 0.dp,
-        shadowElevation = 10.dp,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        modifier = Modifier.fillMaxWidth()
+    Box(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            // 不再 navigationBarsPadding：外层 Scaffold 的 innerPadding 已经把导航栏算进去了，
-            // 这里再加一次就是双计（工具条会浮在导航栏上方一大截，和键盘一起把正文挤没）。
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
         ) {
-            ToolbarAction(painterResource(R.drawable.ic_undo), "撤销", undoAvailable, onUndo, Modifier.weight(1f))
-            ToolbarAction(painterResource(R.drawable.ic_redo), "重做", redoAvailable, onRedo, Modifier.weight(1f))
-            ToolbarAction(Icons.Default.KeyboardArrowUp, "上移", canMoveUp, onMoveUp, Modifier.weight(1f))
-            ToolbarAction(Icons.Default.KeyboardArrowDown, "下移", canMoveDown, onMoveDown, Modifier.weight(1f))
-            ToolbarAction(Icons.Default.Add, "新段", hasActiveBlock, onAdd, Modifier.weight(1f))
-            ToolbarAction(Icons.Default.Delete, "删段", hasActiveBlock, onDelete, Modifier.weight(1f))
+            Row(
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ToolbarAction(
+                    icon = painterResource(R.drawable.ic_undo),
+                    label = "撤销",
+                    enabled = undoAvailable,
+                    onClick = onUndo
+                )
+                ToolbarAction(
+                    icon = painterResource(R.drawable.ic_redo),
+                    label = "重做",
+                    enabled = redoAvailable,
+                    onClick = onRedo
+                )
+            }
         }
-    }
-}
-
-@Composable
-private fun ToolbarAction(
-    icon: ImageVector,
-    label: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    ToolbarActionContent(label, enabled, onClick, modifier) { tint ->
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(21.dp))
     }
 }
 
@@ -1273,47 +1136,23 @@ private fun ToolbarAction(
     icon: Painter,
     label: String,
     enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    onClick: () -> Unit
 ) {
-    ToolbarActionContent(label, enabled, onClick, modifier) { tint ->
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(21.dp))
-    }
-}
-
-@Composable
-private fun ToolbarActionContent(
-    label: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier,
-    icon: @Composable (Color) -> Unit
-) {
-    val interaction = remember { MutableInteractionSource() }
     val alpha by animateFloatAsState(
-        targetValue = if (enabled) 1f else 0.3f,
+        targetValue = if (enabled) 1f else 0.28f,
         animationSpec = tween(Motion.Fast),
         label = "toolbarAction"
     )
-    Column(
-        modifier = modifier
-            .alpha(alpha)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(
-                interactionSource = interaction,
-                indication = androidx.compose.material3.ripple(),
-                enabled = enabled,
-                onClick = onClick
-            )
-            .padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(48.dp)
     ) {
-        icon(MaterialTheme.colorScheme.onSurface)
-        Spacer(Modifier.height(2.dp))
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+            modifier = Modifier.size(20.dp)
         )
     }
 }
@@ -1707,6 +1546,7 @@ private fun ChapterSheet(
     onOpenDirectory: () -> Unit,
     onOpenOutline: () -> Unit,
     onOpenHistory: () -> Unit,
+    onTypeset: () -> Unit,
     onCreateNext: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1732,6 +1572,7 @@ private fun ChapterSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                TextButton(onClick = onTypeset) { Text("一键排版") }
                 TextButton(onClick = onDismiss) { Text("关闭") }
             }
             Row(

@@ -13,7 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-/** 设置页里的「开关 + 标题 + 说明」一行（沉浸 / 打字机 / 预览共用）。 */
+/** 设置页里的「开关 + 标题 + 说明」一行（打字机 / 预览共用）。 */
 @Composable
 fun EditorPrefToggle(
     title: String,
