@@ -2,7 +2,7 @@
 
 # 创作工作台（Creative Workbench）
 
-> 雨刮模拟器（创作工作台）：本地优先的 Android 写作 App——先写，AI 可选。Kotlin/Compose，数据只存本机。
+> 雨刮模拟器（创作工作台）**1.5.0**：本地优先的 Android 写作 App——先写，AI 可选。Kotlin/Compose，数据只存本机。
 > 单机 · 无账号 · 无云同步 · GPL-3.0
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
