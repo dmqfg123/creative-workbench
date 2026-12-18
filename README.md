@@ -23,11 +23,12 @@
 
 ## 下载
 
-> **1.5.0** 源码与 APK 已在 main（tag v1.5.0）；GitHub Release 页面目前仍只有 v1.4.4（1.5.0 暂未创建 Release）。
+> 最新 Release：**v1.5.0**（2026-12-18），包含 APK 资产；源码与 tag 同为 v1.5.0。
 
 - **下载 APK 1.5.0**（4.46 MB，versionCode 150）：
-  - 仓库内文件（推荐）：[release/creative-workbench-1.5.0.apk](https://github.com/dmqfg123/creative-workbench/blob/main/release/creative-workbench-1.5.0.apk?raw=true)
-  - 说明：1.5.0 暂未创建 GitHub Release（发布资产仍是 v1.4.4）；这是 main 上的安装包。
+  - 发布资产（推荐）：[creative-workbench-1.5.0.apk](https://github.com/dmqfg123/creative-workbench/releases/download/v1.5.0/creative-workbench-1.5.0.apk)
+  - 仓库内备份：[release/creative-workbench-1.5.0.apk](https://github.com/dmqfg123/creative-workbench/blob/main/release/creative-workbench-1.5.0.apk?raw=true)
+- 发布页：[Releases · v1.5.0](https://github.com/dmqfg123/creative-workbench/releases/tag/v1.5.0)
 - 旧版本：[Releases · v1.4.4](https://github.com/dmqfg123/creative-workbench/releases/tag/v1.4.4)
 
 > 侧载安装：Android 13+，允许「安装未知来源应用」。首次启动后到「书架右上角齿轮 → 设置 → AI」填 Base URL 与 API Key。
@@ -76,7 +77,7 @@ app/src/test/    180 条单元测试
 
 ## 状态
 
-1.4.4 已在真机（Redmi Note 11 5G / Android 13 / HyperOS）日常使用；180 条单测全绿。本地代码已到 1.5.0（versionCode 150，Room v7），**已完成真机复验（首轮全项 PASS + 复审修复后复验）**；源码在 main / tag v1.5.0，APK 在 `release/creative-workbench-1.5.0.apk`；尚未创建公开 Release。
+1.4.4 已在真机（Redmi Note 11 5G / Android 13 / HyperOS）日常使用；180 条单测全绿。本地代码已到 1.5.0（versionCode 150，Room v7），**已完成真机复验（首轮全项 PASS + 复审修复后复验）**；源码在 main / tag v1.5.0，已发布 GitHub Release v1.5.0（含 APK 资产）；仓库内备份在 `release/creative-workbench-1.5.0.apk`。
 已知待办见 Issues，取舍理由见项目文档与 `docs/`。
 
 ## 参与
